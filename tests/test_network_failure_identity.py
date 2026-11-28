@@ -26,6 +26,15 @@ def chain(error):
     return result
 
 
+def explicit_chain(error):
+    result = []
+    while error is not None:
+        assert len(result) < 64 and all(error is not obj for obj in result)
+        result.append(error)
+        error = error.__cause__
+    return result
+
+
 KINDS = ["refused", "dns", "connect_timeout", "tls_cut", "closed", "header_cut", "head_timeout"]
 
 
@@ -81,7 +90,9 @@ async def test_transport_failure_object_in_sdk_chain(kind, streaming, library):
         reports = [(name, error) for name,error in events if name.endswith(".failed") and error is not None]
         assert reports
         assert any(any(error is obj for obj in objects) for _,error in reports)
+        causal = explicit_chain(caught.value)
+        assert any(any(error is obj for obj in causal) for _, error in reports)
         report = next((name for name,error in reports if any(error is obj for obj in objects)))
         print("IDENTITY " + json.dumps({"provider":NAME,"library":library,"kind":kind,"streaming":streaming,
-            "identity":True,"failed_event":report,"last_event":events[-1][0],
+            "identity":True,"explicit_cause_identity":True,"failed_event":report,"last_event":events[-1][0],
             "module_class":type(caught.value).__name__}), flush=True)
