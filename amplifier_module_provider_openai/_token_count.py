@@ -3,9 +3,12 @@
 import asyncio
 import math
 import re
+import ssl
 
 import openai
-from amplifier_core.llm_errors import LLMError
+from amplifier_core.llm_errors import LLMError, LLMTimeoutError, NetworkError
+
+from ._transport import exception_chain, is_connection_failure
 
 MAX_ATTEMPTS = 3
 ATTEMPT_TIMEOUT = 30
@@ -15,9 +18,34 @@ MAX_RETRY_DELAY = 10
 class TokenCountError(LLMError):
     def __init__(self, diagnostic):
         self.count_failure = diagnostic
-        # The count operation has already exhausted its own retry policy.
-        # An outer generation retry must not multiply or replay that work.
+        # Ordinary count failures stay terminal after the count's own retries.
         super().__init__("Could not check conversation size.", provider="openai", retryable=False)
+
+
+class TokenCountNetworkError(TokenCountError, NetworkError):
+    def __init__(self, diagnostic):
+        super().__init__(diagnostic)
+        self.retryable = True
+
+
+class TokenCountTimeoutError(TokenCountError, LLMTimeoutError):
+    def __init__(self, diagnostic):
+        super().__init__(diagnostic)
+        self.retryable = True
+
+
+def recovery_error(error):
+    # Counting is read-only. It needs no generation-response evidence, but a
+    # bad URL, proxy, certificate or caller hook is not a lost connection.
+    if isinstance(error, (TimeoutError, openai.APITimeoutError)):
+        return TokenCountTimeoutError
+    if isinstance(error, openai.APIConnectionError) and is_connection_failure(error):
+        try:
+            if not any(isinstance(e, ssl.SSLCertVerificationError) for e in exception_chain(error)):
+                return TokenCountNetworkError
+        except Exception:  # noqa: BLE001 - unknown evidence keeps the terminal class
+            return TokenCountError
+    return TokenCountError
 
 
 def failure(error):
@@ -84,10 +112,11 @@ async def count_tokens(client, params, *, before_attempt=None):
             raise
         except (openai.APIError, TimeoutError, RuntimeError, TypeError, ValueError) as error:
             diagnostic = {**failure(error), "attempts": attempt}
+            error_type = recovery_error(error)
             if diagnostic["retryable"] and attempt < MAX_ATTEMPTS:
                 delay = retry_delay(error, attempt)
         # Exit the exception handler before sleeping/raising so the public
         # exception does not retain an SDK body through implicit chaining.
         if delay is None:
-            raise TokenCountError(diagnostic) from None
+            raise error_type(diagnostic) from None
         await asyncio.sleep(delay)

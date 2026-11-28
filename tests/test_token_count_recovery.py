@@ -9,6 +9,7 @@ import httpx
 import openai
 import pytest
 from amplifier_core import ChatRequest, Message
+from amplifier_core.llm_errors import LLMTimeoutError, NetworkError
 
 from amplifier_module_provider_openai import OpenAIProvider, mount
 from amplifier_module_provider_openai import _token_count as counting
@@ -28,12 +29,12 @@ def observe(model, hooks=None):
     return hooks
 
 
-def failure_event(diagnostic):
+def failure_event(diagnostic, outer_retryable=False):
     return ('provider:token_count_failed', {
         'provider': 'openai',
         'operation': 'responses.input_tokens.count',
         'count_failure': diagnostic,
-        'outer_retryable': False,
+        'outer_retryable': outer_retryable,
     })
 
 
@@ -235,7 +236,9 @@ async def test_timeout_has_a_bounded_wire_count(monkeypatch, delays):
         }
         assert len(calls) == 3
         assert delays == [1, 2]
-        assert hooks.events == [failure_event(result.value.count_failure)]
+        assert isinstance(result.value, LLMTimeoutError)
+        assert result.value.retryable is True
+        assert hooks.events == [failure_event(result.value.count_failure, True)]
     finally:
         await sdk.close()
 
@@ -334,10 +337,12 @@ async def test_transport_failures_recover_or_emit_once(category, recover, delays
             assert result.value.count_failure == {
                 'category': category, 'retryable': True, 'attempts': 3,
             }
-            assert result.value.retryable is False
+            # The host may repeat a count before generation, not bypass it.
+            assert isinstance(result.value, LLMTimeoutError if category == 'timeout' else NetworkError)
+            assert result.value.retryable is True
             assert result.value.__context__ is None
             assert result.value.__cause__ is None
-            assert hooks.events == [failure_event(result.value.count_failure)]
+            assert hooks.events == [failure_event(result.value.count_failure, True)]
         assert len(calls) == 3 and len(set(calls)) == 1
         assert delays == [1, 2]
         assert sdk.max_retries == 7 and not sdk.is_closed()
@@ -399,11 +404,14 @@ async def test_hostile_request_id_and_sdk_body_stay_out_of_terminal_diagnostic(o
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ['preflight', 'complete'])
 @pytest.mark.parametrize('coordinator', [None, SimpleNamespace(), SimpleNamespace(hooks=None)])
-async def test_missing_observer_still_raises_count_failure(operation, coordinator, delays):
+@pytest.mark.parametrize('connection', [False, True])
+async def test_missing_observer_still_raises_count_failure(operation, coordinator, connection, delays):
     calls = []
 
     def handler(request):
         calls.append(request.url.path)
+        if connection:
+            raise httpx.ConnectError('offline', request=request)
         return httpx.Response(503, json={'error': {'message': 'private'}})
 
     model, sdk = provider(handler)
@@ -411,7 +419,7 @@ async def test_missing_observer_still_raises_count_failure(operation, coordinato
     try:
         with pytest.raises(counting.TokenCountError) as result:
             await invoke(model, operation)
-        assert result.value.retryable is False
+        assert result.value.retryable is connection
         assert result.value.count_failure['attempts'] == 3
         assert calls == ['/v1/responses/input_tokens'] * 3
     finally:
@@ -506,7 +514,8 @@ async def test_cancellation_through_observer_propagates_and_closes_owned_client(
 
 
 @pytest.mark.asyncio
-async def test_failed_refresh_count_stops_outer_retry_without_replaying_generation(delays):
+@pytest.mark.parametrize('failure', ['service', 'connection', 'timeout'])
+async def test_failed_refresh_count_stops_outer_retry_without_replaying_generation(failure, delays):
     calls = []
 
     def handler(request):
@@ -517,6 +526,9 @@ async def test_failed_refresh_count_stops_outer_retry_without_replaying_generati
         if len(calls) == 2:
             assert request.url.path == '/v1/responses'
             return httpx.Response(503, json={'error': {'message': 'generation unavailable'}})
+        if failure != 'service':
+            error_type = httpx.ConnectError if failure == 'connection' else httpx.ReadTimeout
+            raise error_type('private count failure', request=request)
         return httpx.Response(503, headers={'x-request-id': 'req-count'},
             json={'error': {'message': 'private count body'}})
 
@@ -535,10 +547,12 @@ async def test_failed_refresh_count_stops_outer_retry_without_replaying_generati
         ]
         assert len({body for path, body in calls if path.endswith('/input_tokens')}) == 1
         assert result.value.retryable is False
-        assert result.value.count_failure == {
-            'category': 'service', 'retryable': True, 'httpStatus': 503,
-            'requestId': 'req-count', 'attempts': 3,
-        }
+        assert result.value.count_failure == (
+            {'category': 'service', 'retryable': True, 'httpStatus': 503,
+             'requestId': 'req-count', 'attempts': 3}
+            if failure == 'service' else
+            {'category': failure, 'retryable': True, 'attempts': 3}
+        )
         assert result.value.__context__ is None and result.value.__cause__ is None
         assert [entry for entry in hooks.events if entry[0] == 'provider:token_count_failed'] == [
             failure_event(result.value.count_failure),
@@ -550,5 +564,35 @@ async def test_failed_refresh_count_stops_outer_retry_without_replaying_generati
         assert responses[0]['error'] == str(result.value)
         assert not any(event == 'provider:error' for event, _ in hooks.events)
         assert delays == [1, 1, 2]  # one generation backoff, then two count backoffs
+    finally:
+        await sdk.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['certificate', 'proxy', 'url', 'hook'])
+async def test_non_connection_sdk_failures_do_not_invite_host_recovery(kind, delays):
+    import ssl
+
+    def handler(request):
+        if kind == 'certificate':
+            try:
+                raise ssl.SSLCertVerificationError('private certificate')
+            except ssl.SSLCertVerificationError as cause:
+                raise httpx.ConnectError('private TLS error', request=request) from cause
+        if kind == 'proxy':
+            raise httpx.ProxyError('private proxy', request=request)
+        if kind == 'url':
+            raise httpx.UnsupportedProtocol('private URL', request=request)
+        raise RuntimeError('private caller hook')
+
+    model, sdk = provider(handler)
+    hooks = observe(model)
+    try:
+        with pytest.raises(counting.TokenCountError) as caught:
+            await measure(model)
+        assert type(caught.value) is counting.TokenCountError
+        assert caught.value.retryable is False
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+        assert hooks.events == [failure_event(caught.value.count_failure)]
     finally:
         await sdk.close()
