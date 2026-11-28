@@ -134,6 +134,8 @@ async def test_unrelated_report_cannot_authorize_error_and_last_event_is_require
         error.__cause__ = report
         assert network.can_promote(error)
         await trace("http11.response_closed.complete", {})
+        assert network.can_promote(error)
+        await trace("http11.send_request_headers.started", {})
         assert not network.can_promote(error)
 
 

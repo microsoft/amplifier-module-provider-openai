@@ -15,6 +15,10 @@ PRE_RESPONSE_FAILURES = frozenset({
     "connection.start_tls.failed", "http11.send_request_headers.failed",
     "http11.send_request_body.failed", "http11.receive_response_headers.failed",
 })
+CLEANUP_EVENTS = frozenset({
+    "http11.response_closed.started", "http11.response_closed.complete",
+    "http11.response_closed.failed",
+})
 
 
 @contextmanager
@@ -46,8 +50,9 @@ async def trace_request(request):
 
         async def trace(event, info):
             try:
-                record["last"] = event
-                record["failure"] = info.get("exception") if event in PRE_RESPONSE_FAILURES else None
+                if event not in CLEANUP_EVENTS:
+                    record["last"] = event
+                    record["failure"] = info.get("exception") if event in PRE_RESPONSE_FAILURES else None
                 if event.endswith("receive_response_headers.complete") or "receive_response_body" in event:
                     state["received"] = True
                 if event.startswith("http2."):

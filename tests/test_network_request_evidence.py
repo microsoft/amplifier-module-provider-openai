@@ -212,9 +212,9 @@ async def test_incomplete_or_interim_headers_are_pre_answer(response, streaming)
     async with boundary.local_response(response) as (url, counts):
         p = matrix.provider(url, streaming)
         try:
-            with pytest.raises(errors.LLMError) as caught:
+            with pytest.raises(errors.NetworkError) as caught:
                 await p.complete(matrix.request())
-            assert type(caught.value) is errors.LLMError  # Last report: response_closed.complete.
+            assert type(caught.value) is errors.NetworkError
             assert counts["sends"] == 1
         finally:
             await p.close()
