@@ -1,4 +1,4 @@
-"""Counting retries use the real SDK with an in-memory HTTP transport."""
+"""Counting retries use the real SDK with local or in-memory HTTP transport."""
 import asyncio
 import json
 import sys
@@ -313,41 +313,37 @@ async def test_complete_waits_for_recovered_count_before_request_event_and_gener
 @pytest.mark.asyncio
 @pytest.mark.parametrize('category', ['timeout', 'connection'])
 @pytest.mark.parametrize('recover', [False, True])
-async def test_transport_failures_recover_or_emit_once(category, recover, delays):
-    calls = []
-
-    def handler(request):
-        assert request.url.path == '/v1/responses/input_tokens'
-        assert set(request.extensions['timeout'].values()) == {30}
-        calls.append(request.content)
-        if len(calls) < 3 or not recover:
-            error_type = httpx.ReadTimeout if category == 'timeout' else httpx.ConnectError
-            raise error_type('private transport detail', request=request)
-        return httpx.Response(200, json={'input_tokens': 12})
-
-    model, sdk = provider(handler)
-    hooks = observe(model)
-    try:
-        if recover:
-            assert (await measure(model))['measurement']['input_tokens'] == 12
-            assert hooks.events == []
-        else:
-            with pytest.raises(counting.TokenCountError) as result:
-                await measure(model)
-            assert result.value.count_failure == {
-                'category': category, 'retryable': True, 'attempts': 3,
-            }
-            # The host may repeat a count before generation, not bypass it.
-            assert isinstance(result.value, LLMTimeoutError if category == 'timeout' else NetworkError)
-            assert result.value.retryable is True
-            assert result.value.__context__ is None
-            assert result.value.__cause__ is None
-            assert hooks.events == [failure_event(result.value.count_failure, True)]
-        assert len(calls) == 3 and len(set(calls)) == 1
-        assert delays == [1, 2]
-        assert sdk.max_retries == 7 and not sdk.is_closed()
-    finally:
-        await sdk.close()
+async def test_transport_failures_recover_or_emit_once(category, recover, delays, monkeypatch):
+    from .test_count_transport import endpoint
+    from .test_count_transport import provider as local_provider
+    monkeypatch.setattr(counting, 'ATTEMPT_TIMEOUT', .05)
+    def reply(path, body, attempt):
+        assert path == '/v1/responses/input_tokens'
+        if attempt < 3 or not recover:
+            return 'hang' if category == 'timeout' else None
+        return 200, {'input_tokens': 12}
+    async with endpoint(reply) as (url, calls):
+        model, sdk = local_provider(url)
+        hooks = observe(model)
+        try:
+            if recover:
+                assert (await measure(model))['measurement']['input_tokens'] == 12
+                assert hooks.events == []
+            else:
+                with pytest.raises(counting.TokenCountError) as result:
+                    await measure(model)
+                assert result.value.count_failure == {
+                    'category': category, 'retryable': True, 'attempts': 3,
+                }
+                assert isinstance(result.value, LLMTimeoutError if category == 'timeout' else NetworkError)
+                assert result.value.retryable is True
+                assert result.value.__context__ is None and result.value.__cause__ is None
+                assert hooks.events == [failure_event(result.value.count_failure, True)]
+            assert len(calls) == 3 and len({body for _, body in calls}) == 1
+            assert delays == [1, 2]
+            assert sdk.max_retries == 7 and not sdk.is_closed()
+        finally:
+            await sdk.close()
 
 
 @pytest.mark.asyncio
@@ -419,7 +415,8 @@ async def test_missing_observer_still_raises_count_failure(operation, coordinato
     try:
         with pytest.raises(counting.TokenCountError) as result:
             await invoke(model, operation)
-        assert result.value.retryable is connection
+        # MockTransport supplies no native evidence, even for an HTTPX error.
+        assert result.value.retryable is False
         assert result.value.count_failure['attempts'] == 3
         assert calls == ['/v1/responses/input_tokens'] * 3
     finally:

@@ -3823,7 +3823,8 @@ class OpenAIProvider:
         request_timeout = extra_timeout if timeout is openai.NOT_GIVEN else timeout
         if native_input_tokens is None:
             native_input_tokens = await self._guard_assembled_params_with_provider_count(
-                params, **({"media_guard": media_guard} if media_guard is not None else {})
+                params, allow_count_recovery=False,
+                **({"media_guard": media_guard} if media_guard is not None else {})
             )
         else:
             self._guard_assembled_params(params, native_input_tokens=native_input_tokens)

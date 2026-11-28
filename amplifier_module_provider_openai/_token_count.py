@@ -3,12 +3,16 @@
 import asyncio
 import math
 import re
-import ssl
 
 import openai
 from amplifier_core.llm_errors import LLMError, LLMTimeoutError, NetworkError
 
-from ._transport import exception_chain, is_connection_failure
+from ._transport import (
+    can_promote,
+    is_connection_failure,
+    observe_response,
+    watch_response,
+)
 
 MAX_ATTEMPTS = 3
 ATTEMPT_TIMEOUT = 30
@@ -34,17 +38,21 @@ class TokenCountTimeoutError(TokenCountError, LLMTimeoutError):
         self.retryable = True
 
 
-def recovery_error(error):
-    # Counting is read-only. It needs no generation-response evidence, but a
-    # bad URL, proxy, certificate or caller hook is not a lost connection.
-    if isinstance(error, (TimeoutError, openai.APITimeoutError)):
+# Released loop/context readers identify count failures by this exact name.
+TokenCountNetworkError.__name__ = TokenCountNetworkError.__qualname__ = "TokenCountError"
+TokenCountTimeoutError.__name__ = TokenCountTimeoutError.__qualname__ = "TokenCountError"
+
+
+def recovery_error(error, *, deadline_expired=False):
+    # Only our expired timer or the transport's own reported failure qualifies.
+    # A callback can raise the same exception types without any transport loss.
+    if deadline_expired:
         return TokenCountTimeoutError
-    if isinstance(error, openai.APIConnectionError) and is_connection_failure(error):
-        try:
-            if not any(isinstance(e, ssl.SSLCertVerificationError) for e in exception_chain(error)):
-                return TokenCountNetworkError
-        except Exception:  # noqa: BLE001 - unknown evidence keeps the terminal class
-            return TokenCountError
+    if isinstance(error, openai.APIConnectionError) and can_promote(error):
+        if isinstance(error, openai.APITimeoutError):
+            return TokenCountTimeoutError
+        if is_connection_failure(error):
+            return TokenCountNetworkError
     return TokenCountError
 
 
@@ -94,6 +102,7 @@ async def count_tokens(client, params, *, before_attempt=None):
     # complete wire budget. The copy shares transport and is not ours to close.
     if isinstance(client, openai.AsyncOpenAI):
         client = client.with_options(max_retries=0, timeout=ATTEMPT_TIMEOUT)
+        watch_response(getattr(client, "_client", None))
     counter = client.responses.input_tokens.count
     for attempt in range(1, MAX_ATTEMPTS + 1):
         delay = None
@@ -101,20 +110,22 @@ async def count_tokens(client, params, *, before_attempt=None):
         # retry-catching handler, after any previous backoff and before SDK I/O.
         if before_attempt is not None:
             before_attempt()
-        try:
-            async with asyncio.timeout(ATTEMPT_TIMEOUT):
-                result = await counter(**params)
-            tokens = getattr(result, "input_tokens", None)
-            if type(tokens) is not int or tokens < 0:
-                raise ValueError("Invalid count response")
-            return tokens
-        except asyncio.CancelledError:
-            raise
-        except (openai.APIError, TimeoutError, RuntimeError, TypeError, ValueError) as error:
-            diagnostic = {**failure(error), "attempts": attempt}
-            error_type = recovery_error(error)
-            if diagnostic["retryable"] and attempt < MAX_ATTEMPTS:
-                delay = retry_delay(error, attempt)
+        timer = asyncio.timeout(ATTEMPT_TIMEOUT)
+        with observe_response():
+            try:
+                async with timer:
+                    result = await counter(**params)
+                tokens = getattr(result, "input_tokens", None)
+                if type(tokens) is not int or tokens < 0:
+                    raise ValueError("Invalid count response")
+                return tokens
+            except asyncio.CancelledError:
+                raise
+            except (openai.APIError, TimeoutError, RuntimeError, TypeError, ValueError) as error:
+                diagnostic = {**failure(error), "attempts": attempt}
+                error_type = recovery_error(error, deadline_expired=timer.expired())
+                if diagnostic["retryable"] and attempt < MAX_ATTEMPTS:
+                    delay = retry_delay(error, attempt)
         # Exit the exception handler before sleeping/raising so the public
         # exception does not retain an SDK body through implicit chaining.
         if delay is None:
