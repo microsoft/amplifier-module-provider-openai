@@ -2036,7 +2036,9 @@ class OpenAIProvider:
             return None
         return {key: copy.deepcopy(params[key]) for key in self._COUNT_FIELDS if key in params}
 
-    async def _native_input_token_count(self, params: dict[str, Any], *, media_guard=None) -> int | None:
+    async def _native_input_token_count(
+        self, params: dict[str, Any], *, media_guard=None, allow_recovery=True,
+    ) -> int | None:
         """Return a count, unavailable capability, or a safe counting failure."""
         if not self._provider_count_available():
             return None
@@ -2072,6 +2074,10 @@ class OpenAIProvider:
                 )
             return await count_tokens(count_client, count_params)
         except TokenCountError as error:
+            # A refresh after generation started must never invite a replay of
+            # that generation, either in our retry loop or in the host.
+            if not allow_recovery:
+                error.retryable = False
             try:
                 hooks = getattr(self.coordinator, "hooks", None)
                 if hooks is not None:
@@ -2707,11 +2713,12 @@ class OpenAIProvider:
             self._budget_uncalibrated_warned_models.add(model)
 
     async def _guard_assembled_params_with_provider_count(
-        self, params: dict[str, Any], *, media_guard=None,
+        self, params: dict[str, Any], *, media_guard=None, allow_count_recovery=True,
     ) -> int | None:
         """Apply the final-dispatch guard using a fresh native count when possible."""
         native_input_tokens = await self._native_input_token_count(
-            params, **({"media_guard": media_guard} if media_guard is not None else {})
+            params, **({"media_guard": media_guard} if media_guard is not None else {}),
+            **({"allow_recovery": False} if not allow_count_recovery else {}),
         )
         if media_guard is not None:
             from ._media_request import refused
@@ -3816,7 +3823,8 @@ class OpenAIProvider:
         request_timeout = extra_timeout if timeout is openai.NOT_GIVEN else timeout
         if native_input_tokens is None:
             native_input_tokens = await self._guard_assembled_params_with_provider_count(
-                params, **({"media_guard": media_guard} if media_guard is not None else {})
+                params, allow_count_recovery=False,
+                **({"media_guard": media_guard} if media_guard is not None else {})
             )
         else:
             self._guard_assembled_params(params, native_input_tokens=native_input_tokens)
@@ -4084,7 +4092,9 @@ class OpenAIProvider:
             attempt_native_input_tokens = native_input_tokens
             if generation_attempt:
                 attempt_native_input_tokens = (
-                    await self._guard_assembled_params_with_provider_count(params, **guard_options)
+                    await self._guard_assembled_params_with_provider_count(
+                        params, allow_count_recovery=False, **guard_options
+                    )
                 )
             generation_attempt += 1
 

@@ -36,9 +36,9 @@ def legacy_generation_counter(monkeypatch):
     from amplifier_module_provider_openai import OpenAIProvider
     original = OpenAIProvider._native_input_token_count
 
-    async def count(self, params, *, media_guard=None):
+    async def count(self, params, *, media_guard=None, **kwargs):
         if media_guard is not None:
-            return await original(self, params, media_guard=media_guard)
+            return await original(self, params, media_guard=media_guard, **kwargs)
         client = self._client
         responses = getattr(client, 'responses', None)
         counter = getattr(getattr(responses, 'input_tokens', None), 'count', None)
@@ -48,6 +48,6 @@ def legacy_generation_counter(monkeypatch):
                         for method in (getattr(responses, 'create', None),
                                        getattr(responses, 'stream', None)))):
             return 1
-        return await original(self, params)
+        return await original(self, params, **kwargs)
 
     monkeypatch.setattr(OpenAIProvider, '_native_input_token_count', count)
