@@ -46,7 +46,7 @@ TokenCountTimeoutError.__name__ = TokenCountTimeoutError.__qualname__ = "TokenCo
 def recovery_error(error, *, deadline_expired=False):
     # Only our expired timer or the transport's own reported failure qualifies.
     # A callback can raise the same exception types without any transport loss.
-    if deadline_expired:
+    if deadline_expired and can_promote(error):
         return TokenCountTimeoutError
     if isinstance(error, openai.APIConnectionError) and can_promote(error):
         if isinstance(error, openai.APITimeoutError):

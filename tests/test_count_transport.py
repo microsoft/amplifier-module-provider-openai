@@ -100,11 +100,13 @@ async def test_native_count_transport_matrix(case, expected, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('hook_phase', ['request', 'response'])
-@pytest.mark.parametrize('fault', ['read', 'timeout', 'connect', 'builtin_timeout', 'runtime'])
+@pytest.mark.parametrize('fault', ['read', 'timeout', 'connect', 'builtin_timeout', 'runtime', 'hang'])
 async def test_real_client_hook_fault_keeps_main_count_policy(hook_phase, fault, monkeypatch):
     calls = []
     async def broken(value):
         calls.append(value)
+        if fault == 'hang':
+            await asyncio.Future()
         cls = {'read': httpx.ReadError, 'timeout': httpx.ReadTimeout, 'connect': httpx.ConnectError,
                'builtin_timeout': TimeoutError, 'runtime': RuntimeError}[fault]
         raise cls('private caller fault')
@@ -113,6 +115,13 @@ async def test_real_client_hook_fault_keeps_main_count_policy(hook_phase, fault,
     monkeypatch.setattr(asyncio, 'sleep', sleep)
     async with endpoint(lambda *args: (200, {'input_tokens': 12})) as (url, wires):
         model, sdk = provider(url, hooks={hook_phase: [broken]})
+        if fault == 'hang':
+            monkeypatch.setattr(counting, 'ATTEMPT_TIMEOUT', .01)
+            original_options = sdk.with_options
+            def options(**kwargs):
+                kwargs['timeout'] = 1  # The module's own timer must expire first.
+                return original_options(**kwargs)
+            monkeypatch.setattr(sdk, 'with_options', options)
         try:
             with pytest.raises(counting.TokenCountError) as caught:
                 await measure(model)
@@ -121,6 +130,32 @@ async def test_real_client_hook_fault_keeps_main_count_policy(hook_phase, fault,
             assert len(calls) == (1 if fault == 'runtime' else 3)
             assert len(wires) == (0 if hook_phase == 'request' else len(calls))
             assert caught.value.__cause__ is None and caught.value.__context__ is None
+        finally:
+            await sdk.close()
+
+
+@pytest.mark.asyncio
+async def test_own_count_deadline_on_native_transport_is_recoverable(monkeypatch):
+    monkeypatch.setattr(counting, 'ATTEMPT_TIMEOUT', .01)
+    async def sleep(delay):
+        pass
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+    async with endpoint(lambda *args: 'hang') as (url, wires):
+        model, sdk = provider(url)
+        original_options = sdk.with_options
+        def options(**kwargs):
+            kwargs['timeout'] = 1  # Do not let the SDK timer win this test.
+            return original_options(**kwargs)
+        monkeypatch.setattr(sdk, 'with_options', options)
+        try:
+            with pytest.raises(LLMTimeoutError) as caught:
+                await measure(model)
+            assert isinstance(caught.value, counting.TokenCountError)
+            assert caught.value.retryable is True
+            assert caught.value.count_failure == {
+                'category': 'timeout', 'retryable': True, 'attempts': 3,
+            }
+            assert len(wires) == 3
         finally:
             await sdk.close()
 

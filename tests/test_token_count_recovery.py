@@ -236,9 +236,9 @@ async def test_timeout_has_a_bounded_wire_count(monkeypatch, delays):
         }
         assert len(calls) == 3
         assert delays == [1, 2]
-        assert isinstance(result.value, LLMTimeoutError)
-        assert result.value.retryable is True
-        assert hooks.events == [failure_event(result.value.count_failure, True)]
+        assert type(result.value) is counting.TokenCountError
+        assert result.value.retryable is False
+        assert hooks.events == [failure_event(result.value.count_failure)]
     finally:
         await sdk.close()
 
