@@ -293,11 +293,19 @@ def _validate_gpt_5_5_pro_effort(model_id: str, reasoning_param: Any) -> None:
 
 def _has_unpriced_gpt_6_2_mode(value: Any) -> bool:
     """Visible beta-mode evidence must not become a precise Standard estimate."""
-    from ._capabilities import GPT_6_2_MODELS
+    from ._capabilities import GPT_6_2_MODELS, GPT_6_3_MODELS
 
     model = response_field(value, "model")
-    if not isinstance(model, str) or model not in GPT_6_2_MODELS:
+    if not isinstance(model, str) or model not in GPT_6_2_MODELS | GPT_6_3_MODELS:
         return False
+    if model in GPT_6_3_MODELS and (
+        response_field(response_field(value, "experimental"), "persistent") is not None
+        or response_field(
+            response_field(response_field(value, "reasoning"), "experimental"), "persistent"
+        ) is not None
+        or response_field(response_field(value, "reasoning"), "mode") == "pro"
+    ):
+        return True
     window = response_field(response_field(value, "background_options"), "completion_window")
     if window not in (None, "soonest"):
         return True
@@ -315,6 +323,31 @@ def _validate_gpt_6_params(params: dict[str, Any]) -> None:
         return
 
     reasoning = params.get("reasoning")
+    if model == "gpt-6.3-astra":
+        if isinstance(reasoning, dict) and reasoning.get("mode") not in (None, "standard"):
+            raise kernel_errors.InvalidRequestError(
+                f"Model {model!r} does not support reasoning.mode={reasoning['mode']!r}; "
+                "omit mode or use 'standard'. Pro mode is not supported."
+            )
+        if params.get("service_tier") == "ultrafast":
+            raise kernel_errors.InvalidRequestError(
+                f"Model {model!r} does not support service_tier='ultrafast'; "
+                "use 'fast' or omit the tier. No automatic substitution is performed."
+            )
+        experimental = params.get("experimental")
+        reasoning_experimental = (
+            reasoning.get("experimental") if isinstance(reasoning, dict) else None
+        )
+        if (
+            isinstance(experimental, dict) and "persistent" in experimental
+        ) or (
+            isinstance(reasoning_experimental, dict) and "persistent" in reasoning_experimental
+        ):
+            raise kernel_errors.InvalidRequestError(
+                "GPT-6.3 Astra reasoning.experimental.persistent is not supported by this "
+                "provider's host contract. Use fixed reasoning effort instead; "
+                "persistent mode requires deadline and clock-tool lifecycle support."
+            )
     effort = reasoning.get("effort") if isinstance(reasoning, dict) else reasoning
     allowed_efforts = policy.allowed_efforts
     if effort is not None and (
@@ -1718,11 +1751,11 @@ class OpenAIProvider:
 
     def _prepare_gpt_6_params(self, params: dict[str, Any]) -> None:
         """Apply exact-model final-wire rules; retain this internal call seam."""
-        from ._capabilities import GPT_6_2_MODELS
+        from ._capabilities import GPT_6_2_MODELS, GPT_6_3_MODELS
 
         body = params.get("extra_body")
         if isinstance(body, dict) and any(
-            isinstance(model, str) and model in GPT_6_2_MODELS
+            isinstance(model, str) and model in GPT_6_2_MODELS | GPT_6_3_MODELS
             for model in (params.get("model"), body.get("model"))
         ):
             # The SDK overlays extra_body last. Validate that actual identity
@@ -1730,6 +1763,9 @@ class OpenAIProvider:
             effective = {**params, **body}
             effective.pop("extra_body", None)
             self._prepare_gpt_6_params(effective)
+            # Budget ceilings and compaction identity must use the model that
+            # the SDK will actually submit, not the superseded connection pin.
+            params["model"] = effective["model"]
             for field in ("prompt_cache_retention", "temperature", "top_p",
                           "top_logprobs", "logprobs", "include"):
                 if field not in effective:
@@ -1743,6 +1779,11 @@ class OpenAIProvider:
         model = params.get("model")
         _validate_gpt_5_5_pro_effort(model, params.get("reasoning"))
         policy = get_request_policy(model)
+        if model in GPT_6_3_MODELS and params.get("prompt_cache_retention") is not None:
+            raise kernel_errors.InvalidRequestError(
+                "GPT-6.3 Astra does not support prompt_cache_retention; remove it "
+                "and use prompt_cache_options.ttl='30m' or '12h'."
+            )
         legacy_retention = (
             params.pop("prompt_cache_retention", None) if policy.cache_ttls else None
         )
@@ -2259,6 +2300,16 @@ class OpenAIProvider:
                     )
             if reasoning is None:
                 reasoning = self.reasoning
+            # Check the effective reasoning before its legacy projection drops
+            # extension keys. SDK overrides still win, including the model.
+            extras = self.extra_request_params
+            body = extras.get("extra_body") or {}
+            final_model = body.get("model", extras.get("model", model_name))
+            if final_model == "gpt-6.3-astra":
+                _validate_gpt_6_params({
+                    "model": final_model,
+                    "reasoning": body.get("reasoning", extras.get("reasoning", reasoning)),
+                })
             _validate_reasoning_mode(reasoning)
             _validate_reasoning_context(reasoning)
             if reasoning:
@@ -2340,13 +2391,20 @@ class OpenAIProvider:
             retention = kwargs.get(
                 "prompt_cache_retention", self.prompt_cache_retention
             ) or None
+            # An expert SDK overlay can select Astra from an older connection.
+            # Do not mistake that older model's implicit legacy hint for an
+            # explicit request. Explicit config/call/extra values still fail.
+            extras = self.extra_request_params
+            final_model = (extras.get("extra_body") or {}).get(
+                "model", extras.get("model", model_name)
+            )
             if (
-                get_request_policy(model_name).cache_ttls
+                (get_request_policy(model_name).cache_ttls or final_model == "gpt-6.3-astra")
                 and "prompt_cache_retention" not in self.config
                 and "prompt_cache_retention" not in kwargs
             ):
                 retention = None
-            if not get_request_policy(model_name).cache_ttls:
+            if not get_request_policy(model_name).cache_ttls and final_model != "gpt-6.3-astra":
                 retention = _drop_unsupported_in_memory_retention(
                     model_name,
                     retention,
@@ -2371,7 +2429,7 @@ class OpenAIProvider:
             if background_mode:
                 params["background"] = True
             if kwargs.get("extended_thinking") and "reasoning" not in params:
-                from ._capabilities import GPT_6_2_MODELS
+                from ._capabilities import GPT_6_2_MODELS, GPT_6_3_MODELS
 
                 extras = self.extra_request_params
                 final_model = (extras.get("extra_body") or {}).get(
@@ -2380,7 +2438,7 @@ class OpenAIProvider:
                 params["reasoning"] = {
                     "effort": kwargs.get("reasoning_effort")
                     or (
-                        "medium" if final_model in GPT_6_2_MODELS
+                        "medium" if final_model in GPT_6_2_MODELS | GPT_6_3_MODELS
                         else self.config.get("reasoning_effort", "high")
                     ),
                     "summary": self.reasoning_summary,
@@ -2487,8 +2545,21 @@ class OpenAIProvider:
         replay = replay_calls(originals)
         plan_observations(originals, replay)
         effective_model = self._resolve_request_model(request, kwargs.get("model"))
+        history_model = effective_model
         effective_model = self.extra_request_params.get("model", effective_model)
         effective_model = (self.extra_request_params.get("extra_body") or {}).get("model", effective_model)
+        from .compaction import KEY
+
+        if effective_model != history_model and any(
+            KEY in (message.get("metadata") or {}) for message in originals
+        ):
+            # Conversion would expand an opaque window using history_model
+            # before the expert override changes its wire identity. Require
+            # the host's explicit checkpoint handoff/rebuild instead.
+            raise kernel_errors.InvalidRequestError(
+                "Model-changing request overrides cannot replay compacted history; "
+                "rebuild from original history or use a qualified checkpoint handoff."
+            )
         history_tools = self.extra_request_params.get(
             "tools", [*(request.tools or []), *(kwargs.get("tools") or [])]
         )
@@ -3395,9 +3466,9 @@ class OpenAIProvider:
 
     def supports_native_compaction(self, *, model: str | None = None) -> bool:
         """Only claim the official endpoint contract, never an inherited proxy."""
-        from .compaction import QUALIFIED_SWITCH
+        from .compaction import SCOPED_MODELS
 
-        if (model or self.default_model) in QUALIFIED_SWITCH and self._standalone_compaction_scope() is None:
+        if (model or self.default_model) in SCOPED_MODELS and self._standalone_compaction_scope() is None:
             return False
         return self._uses_standard_openai_endpoint() and callable(getattr(self.client.responses, "compact", None))
 
@@ -3411,7 +3482,7 @@ class OpenAIProvider:
         from .compaction import KEY, canonical_window, matches_scope
 
         state = (message.get("metadata") or {}).get(KEY)
-        if isinstance(state, dict) and "scope" in state:
+        if isinstance(state, dict) and ("scope" in state or model == "gpt-6.3-astra"):
             if not matches_scope(state, self._standalone_compaction_scope()):
                 raise ValueError("Native compacted context belongs to a different connection")
         return canonical_window(message, model)
@@ -3499,7 +3570,7 @@ class OpenAIProvider:
         """
         from ._media_request import marked, refused
         from .compaction import (
-            QUALIFIED_SWITCH,
+            SCOPED_MODELS,
             SOL_UPGRADE,
             canonical_usage,
             compacted_message,
@@ -3515,6 +3586,10 @@ class OpenAIProvider:
             raise NotImplementedError("This endpoint does not advertise native Responses compaction")
         assembled = self._budget_params(request)
         params, updates = operation_params(assembled, request.messages)
+        if not self.supports_native_compaction(model=params["model"]):
+            raise NotImplementedError(
+                "This model/connection does not advertise native Responses compaction"
+            )
         input_tokens = await self._guard_assembled_params_with_provider_count(
             {**params, "max_output_tokens": assembled["max_output_tokens"]}
         )
@@ -3536,7 +3611,7 @@ class OpenAIProvider:
         usage = getattr(response, "usage", None)
         if hasattr(usage, "model_dump"):
             usage = usage.model_dump()
-        scoped_model = params["model"] in QUALIFIED_SWITCH or params["model"] == SOL_UPGRADE[0]
+        scoped_model = params["model"] in SCOPED_MODELS or params["model"] == SOL_UPGRADE[0]
         scope = self._standalone_compaction_scope() if scoped_model else None
         return {"kind": "native", "message": compacted_message(params["model"], output, scope=scope),
                 "usage": canonical_usage(usage), "input_tokens": input_tokens}
@@ -3544,7 +3619,12 @@ class OpenAIProvider:
     async def _compact_configuration_updates(self, request, params, updates, input_tokens):
         """One explicit Responses trigger; never retry or strip update history."""
         from ._response_handling import response_items
-        from .compaction import canonical_usage, submit_compaction
+        from .compaction import (
+            SCOPED_MODELS,
+            SOL_UPGRADE,
+            canonical_usage,
+            submit_compaction,
+        )
         from .configuration_updates import compacted_update_message
 
         # This separate operation has no retry/fallback path: a transport error
@@ -3560,11 +3640,14 @@ class OpenAIProvider:
         usage = getattr(response, "usage", None)
         if hasattr(usage, "model_dump"):
             usage = usage.model_dump()
+        scoped_model = params["model"] in SCOPED_MODELS or params["model"] == SOL_UPGRADE[0]
+        scope = self._standalone_compaction_scope() if scoped_model else None
         return {
             "kind": "native",
             "message": compacted_update_message(
                 params["model"], output, updates,
                 request_effort=(params.get("reasoning") or {}).get("effort"),
+                scope=scope,
             ),
             "usage": canonical_usage(usage),
             "input_tokens": input_tokens,
@@ -4753,7 +4836,10 @@ class OpenAIProvider:
                     list(getattr(final_response, "output", []) or [])
                 )
                 if incomplete_calls:
-                    caps = get_capabilities(params["model"])
+                    # Subclasses may bind a customer deployment name to a
+                    # canonical model policy. Keep that wire name unchanged,
+                    # but resolve policy exactly as for initial assembly.
+                    caps = get_capabilities(self._resolve_request_model(request, params["model"]))
                     cap_tokens = caps.max_output_tokens or DEFAULT_MAX_TOKENS
                     current_budget = params.get("max_output_tokens") or 0
                     call_desc = ", ".join(

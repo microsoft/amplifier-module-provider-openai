@@ -137,6 +137,38 @@ The default is `gpt-6.2-sol` (November 2026 Sol-family refresh). Explicit
 `default_model` pins are preserved. Routing bundles choose their own candidates;
 this provider default does not alter their tier policy.
 
+- `gpt-6.3-astra` - Exact flagship ID, with a 1,050,000-token native window,
+  922,000 maximum input and 128,000 maximum output. The input budget remains
+  272,000 by default (922,000 with `enable_long_context: true`), before the
+  existing 4,096-token preflight safety reserve. Fixed efforts are `low`,
+  `medium`, `high`, `xhigh`, `max`; configured `reasoning_effort: none` still
+  means omission, not a literal API effort. Explicit `none`/`minimal`,
+  sampling/logprobs, `reasoning.mode: pro`, `service_tier: ultrafast` and legacy
+  `prompt_cache_retention` fail before dispatch, including SDK `extra_body`
+  overrides. Use standard mode, Fast (or omit the tier), and cache TTL `30m`/`12h`
+  explicitly rather than relying on automatic substitution.
+  Standard short-context input/cache-read/output prices are $8/$0.40/$40 per
+  million tokens, with 30m/12h writes $10/$20. Above 272,000 input tokens the
+  **whole request** uses $16/$0.80/$60 and $20/$40 writes. Fast/priority is 2x;
+  unqualified tiers or missing tier/cache-write-lifetime evidence leave cost
+  unknown. No model default, recommendation replacement, sibling alias or dated
+  snapshot is added.
+  [Model facts](https://developers.openai.com/api/docs/models/gpt-6.3-astra.md)
+  and [migration](https://developers.openai.com/api/docs/guides/latest-model.md?model=gpt-6.3-astra)
+  checked 2026-12-11.
+- **GPT-6.3 host boundary:** existing text/image, fixed-reasoning, tools,
+  native steering/async and bounded configuration-update paths reuse the
+  exact-ID policies, not a blanket GPT-6 prefix assumption. This is offline
+  compatibility, not live account/host qualification. Astra's new native audio
+  and `video_read` API features do not establish end-to-end Amplifier media
+  contracts and are not newly advertised here. New beta persistent reasoning
+  (`reasoning.experimental.persistent.deadline: "24h"`, no effort and a clock tool) is
+  distinct from the older `reasoning.context` replay selector; requests using
+  `reasoning.experimental.persistent` are refused because this provider has no qualified
+  deadline/clock-tool lifecycle contract. No automatic persistent opt-in or
+  generic media adapter is added. Visible unpriced beta modes in responses
+  retain token usage but leave cost unknown.
+
 - `gpt-6.2-astra` / `gpt-6.2-sol` - Exact IDs, text/image input and text output, 1,050,000-token native window, 922,000 maximum input, 128,000 maximum output. The reported input budget remains 272,000 by default (922,000 with long context opted in); preflight keeps its existing safety reserve. Native `apply_patch`, `computer`, and tool search are supported by Responses, not Chat Completions tool calling. The [OpenAI model catalog](https://developers.openai.com/api/docs/models) lists `low`, `medium`, `high`, `xhigh`, and `max` for both models. The session setting `reasoning_effort: none` omits the parameter. An explicit wire value of `none` or `minimal` is rejected before dispatch. Sampling/logprobs parameters and `include: ["message.output_text.logprobs"]` are rejected before dispatch. No snapshots, sibling aliases, model-switch history stripping, multi-agent beta or background-discount opt-in is added.
 - GPT-6.2 Standard prices per 1M input/cache-read/output tokens are $8/$0.40/$40 (Astra) and $2/$0.10/$10 (Sol); 30m/12h writes are $10/$20 and $2.50/$5. Above 272,000 input tokens the entire request uses 2x input/cache/write and 1.5x output rates. Fast is 2x; no published 6.2 Flex rate is assumed, and date-dependent Ultrafast remains unknown. Missing tier or cache-write lifetime evidence still yields unknown cost. [Official models](https://developers.openai.com/api/docs/models/gpt-6.2-astra), [migration](https://developers.openai.com/api/docs/guides/latest-model), [pricing](https://developers.openai.com/api/docs/pricing) checked 2026-11-17.
 - Visible non-default `background_options.completion_window` or enabled `multi_agent` in the assembled GPT-6.2 request or response leaves cost unknown rather than labelling an undiscounted/partial Standard estimate exact. This does not enable or implement beta billing. Raw `compute_cost` still accepts only its documented token counts and service tier; callers pricing other modes must not pass them as ordinary Standard usage.
@@ -1454,6 +1486,10 @@ window unchanged, validates the model identity, and does not fabricate tool
 results inside it. Count and fit the complete assembled window via
 `request_budget`; the short carrier label is not its token count. A missing or
 invalid carrier must rebuild from original history, not continue with the label.
+
+GPT-6.3 Astra's same-model checkpoints require a current-connection binding.
+No GPT-6.3 cross-model compacted-window handoff is qualified: rebuild from
+original history rather than relabelling another model's opaque checkpoint.
 
 A GPT-6.1 Sol checkpoint bound to the current OpenAI connection can continue
 directly on GPT-6.2 Sol. Older checkpoints lack a connection binding. For this

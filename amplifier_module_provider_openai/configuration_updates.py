@@ -214,11 +214,11 @@ def reject_standalone(params: dict[str, Any]) -> None:
         )
 
 
-def compacted_update_message(model, output, updates, *, request_effort):
+def compacted_update_message(model, output, updates, *, request_effort, scope=None):
     """Keep the opaque returned window intact and restate the last explicit effort."""
     from .compaction import compacted_message
 
-    message = compacted_message(model, output)
+    message = compacted_message(model, output, scope=scope)
     message["metadata"][RESTATE_KEY] = {
         "version": 1,
         "model": model,
