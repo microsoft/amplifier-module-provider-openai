@@ -1,4 +1,4 @@
-"""Exact GPT-6.2 policy and final SDK/native wires; entirely offline."""
+"""Shared exact GPT-6.2/6.3 policy and final SDK/native wires; entirely offline."""
 
 import copy
 import json
@@ -28,7 +28,7 @@ from amplifier_module_provider_openai._model_listing import MODEL_SUPERSESSION
 from amplifier_module_provider_openai.native import NativeResponsesProvider
 from tests.test_native_transport import Owner, Socket, created, finished
 
-MODELS = ("gpt-6.2-astra", "gpt-6.2-sol")
+MODELS = ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
@@ -331,7 +331,9 @@ def test_explicit_nonbeta_settings_keep_known_standard_cost(model):
     )
 
 
-@pytest.mark.parametrize("model,scale", [("gpt-6.2-astra", 4), ("gpt-6.2-sol", 1)])
+@pytest.mark.parametrize("model,scale", [
+    ("gpt-6.2-astra", 4), ("gpt-6.2-sol", 1), ("gpt-6.3-astra", 4),
+])
 @pytest.mark.parametrize("tokens,expected", [
     (272_000, "0.654"), (272_001, "1.208004"),
 ])

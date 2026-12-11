@@ -45,7 +45,12 @@ import re
 from collections.abc import Mapping
 from decimal import Decimal
 
-from ._capabilities import GPT_6_2_MODELS, GPT_6_MODELS, get_capabilities
+from ._capabilities import (
+    GPT_6_2_MODELS,
+    GPT_6_3_MODELS,
+    GPT_6_MODELS,
+    get_capabilities,
+)
 
 # ---------------------------------------------------------------------------
 # Internal constants
@@ -86,6 +91,14 @@ _SNAPSHOT_RE = re.compile(r"^(?P<base>.+)-\d{4}-\d{2}-\d{2}$")
 # Dated snapshots are handled by _find_rates() — no duplicate entries needed here.
 #
 _RATES: dict[str, dict[str, Decimal]] = {
+    # https://developers.openai.com/api/docs/models/gpt-6.3-astra.md (2026-12-11)
+    "gpt-6.3-astra": {
+        "input_per_m": Decimal("8.00"),
+        "output_per_m": Decimal("40.00"),
+        "cache_read_per_m": Decimal("0.40"),
+        "cache_write_per_m": Decimal("10.00"),
+        "cache_write_12h_per_m": Decimal("20.00"),
+    },
     # Exact GPT-6.2 Standard prices, checked 2026-11-17.
     "gpt-6.2-astra": {
         "input_per_m": Decimal("8.00"),
@@ -330,6 +343,13 @@ _RATES: dict[str, dict[str, Decimal]] = {
 #   luna  input $0.40  cached $0.04  cache-write  $0.50  output  $1.80
 # Source: https://developers.openai.com/api/docs/pricing.md (verified 2026-11-06).
 _LONG_RATES: dict[str, dict[str, Decimal]] = {
+    "gpt-6.3-astra": {
+        "input_per_m": Decimal("16.00"),
+        "output_per_m": Decimal("60.00"),
+        "cache_read_per_m": Decimal("0.80"),
+        "cache_write_per_m": Decimal("20.00"),
+        "cache_write_12h_per_m": Decimal("40.00"),
+    },
     "gpt-6.2-astra": {
         "input_per_m": Decimal("16.00"),
         "output_per_m": Decimal("60.00"),
@@ -540,8 +560,8 @@ def compute_cost(
             return None
         tier = service_tier.lower()
         if tier == "flex":
-            # No published GPT-6.2 Flex rate. Do not borrow an older discount.
-            if model in GPT_6_2_MODELS:
+            # No published GPT-6.2/6.3 Flex rate. Do not borrow an older discount.
+            if model in GPT_6_2_MODELS | GPT_6_3_MODELS:
                 return None
             tier_multiplier = Decimal("0.5")
         elif tier in {"priority", "fast"}:

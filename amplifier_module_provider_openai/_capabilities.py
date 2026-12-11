@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 
 __all__ = [
     "GPT_6_2_MODELS",
+    "GPT_6_3_MODELS",
     "GPT_6_MODELS",
     "GPT_6_SOL_LUNA_MODELS",
     "ModelCapabilities",
@@ -22,9 +23,10 @@ __all__ = [
 ]
 
 GPT_6_2_MODELS = frozenset({"gpt-6.2-astra", "gpt-6.2-sol"})
+GPT_6_3_MODELS = frozenset({"gpt-6.3-astra"})
 GPT_6_MODELS = frozenset(
     {"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"}
-) | GPT_6_2_MODELS
+) | GPT_6_2_MODELS | GPT_6_3_MODELS
 GPT_6_SOL_LUNA_MODELS = frozenset({"gpt-6-sol", "gpt-6-luna"})
 GPT_5_6_MODELS = frozenset(
     {"gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}
@@ -53,14 +55,16 @@ class RequestPolicy:
 _EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
 _MODERN_EFFORTS = frozenset(_EFFORT_ORDER)
 _CACHE_TTLS = frozenset({"30m", "12h"})
-# The OpenAI model catalog lists low through max for GPT-6.2 Astra and Sol.
+# GPT-6.3 Astra also accepts low through max, never none/minimal.
+# https://developers.openai.com/api/docs/models/gpt-6.3-astra.md (2026-12-11)
 # https://developers.openai.com/api/docs/models
 _REQUEST_POLICIES = {
     **{
         model: RequestPolicy(
             allowed_efforts=(
                 _MODERN_EFFORTS - {"none"}
-                if model in {"gpt-6-astra", "gpt-6.1-sol"} or model in GPT_6_2_MODELS
+                if model in {"gpt-6-astra", "gpt-6.1-sol"}
+                or model in GPT_6_2_MODELS | GPT_6_3_MODELS
                 else _MODERN_EFFORTS
             ),
             cache_ttls=_CACHE_TTLS,
