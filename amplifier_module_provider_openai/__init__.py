@@ -300,6 +300,9 @@ def _has_unpriced_gpt_6_2_mode(value: Any) -> bool:
         return False
     if model in GPT_6_3_MODELS and (
         response_field(response_field(value, "experimental"), "persistent") is not None
+        or response_field(
+            response_field(response_field(value, "reasoning"), "experimental"), "persistent"
+        ) is not None
         or response_field(response_field(value, "reasoning"), "mode") == "pro"
     ):
         return True
@@ -332,9 +335,16 @@ def _validate_gpt_6_params(params: dict[str, Any]) -> None:
                 "use 'fast' or omit the tier. No automatic substitution is performed."
             )
         experimental = params.get("experimental")
-        if isinstance(experimental, dict) and "persistent" in experimental:
+        reasoning_experimental = (
+            reasoning.get("experimental") if isinstance(reasoning, dict) else None
+        )
+        if (
+            isinstance(experimental, dict) and "persistent" in experimental
+        ) or (
+            isinstance(reasoning_experimental, dict) and "persistent" in reasoning_experimental
+        ):
             raise kernel_errors.InvalidRequestError(
-                "GPT-6.3 Astra experimental.persistent is not supported by this "
+                "GPT-6.3 Astra reasoning.experimental.persistent is not supported by this "
                 "provider's host contract. Use fixed reasoning effort instead; "
                 "persistent mode requires deadline and clock-tool lifecycle support."
             )

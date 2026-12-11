@@ -24,6 +24,10 @@ INVALID_OPTIONS = [
     ({"experimental": {"persistent": {"deadline": "24h"}}}, "host contract"),
     ({"experimental": {"persistent": {"deadline": "24h"}},
       "reasoning": {"effort": "high"}}, "host contract"),
+    ({"reasoning": {"experimental": {"persistent": {"deadline": "24h"}}},
+      "tools": [{"type": "clock"}]}, "host contract"),
+    ({"reasoning": {"effort": "high", "experimental": {"persistent": {"deadline": "24h"}}}},
+     "host contract"),
     ({"prompt_cache_retention": "24h"}, "prompt_cache_retention"),
     ({"prompt_cache_retention": "in_memory"}, "prompt_cache_retention"),
 ]
@@ -95,6 +99,7 @@ def test_final_overlay_omits_inherited_cache_default_without_changing_supported_
 
 @pytest.mark.parametrize("mode", [
     {"experimental": {"persistent": {"deadline": "24h"}}},
+    {"reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}},
     {"reasoning": {"mode": "pro"}},
     {"background_options": {"completion_window": "2h"}},
     {"multi_agent": {"enabled": True}},

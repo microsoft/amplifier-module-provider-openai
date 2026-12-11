@@ -162,9 +162,9 @@ this provider default does not alter their tier policy.
   compatibility, not live account/host qualification. Astra's new native audio
   and `video_read` API features do not establish end-to-end Amplifier media
   contracts and are not newly advertised here. New beta persistent reasoning
-  (`experimental.persistent.deadline: "24h"`, no effort and a clock tool) is
+  (`reasoning.experimental.persistent.deadline: "24h"`, no effort and a clock tool) is
   distinct from the older `reasoning.context` replay selector; requests using
-  `experimental.persistent` are refused because this provider has no qualified
+  `reasoning.experimental.persistent` are refused because this provider has no qualified
   deadline/clock-tool lifecycle contract. No automatic persistent opt-in or
   generic media adapter is added. Visible unpriced beta modes in responses
   retain token usage but leave cost unknown.
