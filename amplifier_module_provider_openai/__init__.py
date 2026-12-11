@@ -4805,7 +4805,10 @@ class OpenAIProvider:
                     list(getattr(final_response, "output", []) or [])
                 )
                 if incomplete_calls:
-                    caps = get_capabilities(params["model"])
+                    # Subclasses may bind a customer deployment name to a
+                    # canonical model policy. Keep that wire name unchanged,
+                    # but resolve policy exactly as for initial assembly.
+                    caps = get_capabilities(self._resolve_request_model(request, params["model"]))
                     cap_tokens = caps.max_output_tokens or DEFAULT_MAX_TOKENS
                     current_budget = params.get("max_output_tokens") or 0
                     call_desc = ", ".join(
