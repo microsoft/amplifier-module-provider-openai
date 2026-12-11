@@ -585,7 +585,8 @@ async def test_native_compaction_budget_and_guard_count_exact_wire_input(with_up
 
 
 @pytest.mark.asyncio
-async def test_explicit_compaction_uses_responses_not_standalone_then_restates():
+@pytest.mark.parametrize("model", [MODEL, "gpt-6.2-astra", "gpt-6.3-astra"])
+async def test_explicit_compaction_uses_responses_not_standalone_then_restates(model):
     calls = []
     window = [{"type": "compaction", "id": "cmp1", "encrypted_content": "opaque"}]
 
@@ -595,26 +596,39 @@ async def test_explicit_compaction_uses_responses_not_standalone_then_restates()
         if request.url.path.endswith("/input_tokens"):
             return httpx.Response(200, json={"input_tokens": 30})
         assert request.url.path == "/v1/responses"
-        assert body["input"][-1] == {"type": "compaction_trigger"}
-        return httpx.Response(200, json=response_body(window))
+        compacting = body["input"][-1] == {"type": "compaction_trigger"}
+        return httpx.Response(200, json={
+            **response_body(window if compacting else None), "model": model,
+        })
 
     async with openai.AsyncOpenAI(
         api_key="offline", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     ) as client:
-        p = provider(client=client)
-        request = request_with_update()
+        p = provider({"default_model": model, "use_streaming": False}, client=client)
+        request = request_with_update(model)
         before = request.model_dump()
         compacted = await p.compact_context(request)
         assert request.model_dump() == before
         body = next(body for path, body in calls if path == "/v1/responses")
         assert body["reasoning"]["effort"] == "low"
         assert body["store"] is False
-        wire = p._budget_params(ChatRequest(messages=[
+        continuation = ChatRequest(messages=[
             Message(**compacted["message"]), Message(role="user", content="Next"),
-        ]))["input"]
+        ])
+        wire = p._budget_params(continuation)["input"]
         assert wire == [*window, {"type": "configuration_update", "reasoning": {"effort": "high"}}, {
             "role": "user", "content": [{"type": "input_text", "text": "Next"}],
         }]
+        if model != MODEL:
+            assert compacted["message"]["metadata"]["openai:compaction"]["scope"] == p._standalone_compaction_scope()
+        await p.complete(continuation)
+        assert calls[-1][1]["input"] == wire
+        if model != MODEL:
+            before_calls = len(calls)
+            client.api_key = "wrong-account"
+            with pytest.raises(ValueError, match="different connection"):
+                await p.complete(continuation)
+            assert len(calls) == before_calls  # No count or generation.
         assert not any(path.endswith("/compact") for path, _ in calls)
 
 

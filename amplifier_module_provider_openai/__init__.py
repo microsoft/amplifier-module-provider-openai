@@ -2300,6 +2300,16 @@ class OpenAIProvider:
                     )
             if reasoning is None:
                 reasoning = self.reasoning
+            # Check the effective reasoning before its legacy projection drops
+            # extension keys. SDK overrides still win, including the model.
+            extras = self.extra_request_params
+            body = extras.get("extra_body") or {}
+            final_model = body.get("model", extras.get("model", model_name))
+            if final_model == "gpt-6.3-astra":
+                _validate_gpt_6_params({
+                    "model": final_model,
+                    "reasoning": body.get("reasoning", extras.get("reasoning", reasoning)),
+                })
             _validate_reasoning_mode(reasoning)
             _validate_reasoning_context(reasoning)
             if reasoning:
@@ -2535,8 +2545,21 @@ class OpenAIProvider:
         replay = replay_calls(originals)
         plan_observations(originals, replay)
         effective_model = self._resolve_request_model(request, kwargs.get("model"))
+        history_model = effective_model
         effective_model = self.extra_request_params.get("model", effective_model)
         effective_model = (self.extra_request_params.get("extra_body") or {}).get("model", effective_model)
+        from .compaction import KEY
+
+        if effective_model != history_model and any(
+            KEY in (message.get("metadata") or {}) for message in originals
+        ):
+            # Conversion would expand an opaque window using history_model
+            # before the expert override changes its wire identity. Require
+            # the host's explicit checkpoint handoff/rebuild instead.
+            raise kernel_errors.InvalidRequestError(
+                "Model-changing request overrides cannot replay compacted history; "
+                "rebuild from original history or use a qualified checkpoint handoff."
+            )
         history_tools = self.extra_request_params.get(
             "tools", [*(request.tools or []), *(kwargs.get("tools") or [])]
         )
@@ -3596,7 +3619,12 @@ class OpenAIProvider:
     async def _compact_configuration_updates(self, request, params, updates, input_tokens):
         """One explicit Responses trigger; never retry or strip update history."""
         from ._response_handling import response_items
-        from .compaction import canonical_usage, submit_compaction
+        from .compaction import (
+            SCOPED_MODELS,
+            SOL_UPGRADE,
+            canonical_usage,
+            submit_compaction,
+        )
         from .configuration_updates import compacted_update_message
 
         # This separate operation has no retry/fallback path: a transport error
@@ -3612,11 +3640,14 @@ class OpenAIProvider:
         usage = getattr(response, "usage", None)
         if hasattr(usage, "model_dump"):
             usage = usage.model_dump()
+        scoped_model = params["model"] in SCOPED_MODELS or params["model"] == SOL_UPGRADE[0]
+        scope = self._standalone_compaction_scope() if scoped_model else None
         return {
             "kind": "native",
             "message": compacted_update_message(
                 params["model"], output, updates,
                 request_effort=(params.get("reasoning") or {}).get("effort"),
+                scope=scope,
             ),
             "usage": canonical_usage(usage),
             "input_tokens": input_tokens,

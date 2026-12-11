@@ -5,12 +5,15 @@ all fixed efforts, counts, budgets, pricing/cache lifetimes and native socket.
 """
 
 import copy
+import json
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from amplifier_core import llm_errors
 from amplifier_core.message_models import ChatRequest, Message
+from openai import AsyncOpenAI
 
 from amplifier_module_provider_openai import OpenAIProvider
 from amplifier_module_provider_openai._capabilities import get_capabilities
@@ -200,3 +203,87 @@ def test_standalone_compaction_projection_keeps_actual_sdk_overlay():
     }, [])
     assert params == {"model": MODEL, "input": "final", "instructions": "final instructions"}
     assert updates == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["config", "call", "request"])
+@pytest.mark.parametrize("overlay", ["none", "top", "body"])
+async def test_ordinary_persistent_reasoning_is_rejected_before_lossy_projection(source, overlay):
+    calls = []
+    reasoning = {"experimental": {"persistent": {"deadline": "24h"}}}
+    config = {"default_model": MODEL if overlay == "none" else "gpt-6.2-astra",
+              "use_streaming": False, "max_retries": 0}
+    if source == "config":
+        config["reasoning"] = copy.deepcopy(reasoning)
+    if overlay != "none":
+        values = {"model": MODEL}
+        config["extra_request_params"] = {"extra_body": values} if overlay == "body" else values
+    req = request(**({"reasoning": copy.deepcopy(reasoning)} if source == "request" else {}))
+    options = {"reasoning": copy.deepcopy(reasoning)} if source == "call" else {}
+    before = copy.deepcopy((config, req.model_dump(), options))
+
+    def handler(outgoing):
+        calls.append(outgoing.url.path)
+        if outgoing.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 1})
+        from tests.test_configuration_updates import response_body
+        return httpx.Response(200, json={**response_body(), "model": MODEL})
+
+    async with AsyncOpenAI(
+        api_key="offline", max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False),
+    ) as client:
+        p = OpenAIProvider(client=client, config=config)
+        with pytest.raises(llm_errors.InvalidRequestError, match="host contract"):
+            await p.complete(req, **options)
+    assert calls == []
+    assert (config, req.model_dump(), options) == before
+
+
+@pytest.mark.parametrize("overlay", ["top", "body"])
+def test_preprojection_validation_respects_final_reasoning_override(overlay):
+    values = {"reasoning": {"effort": "high"}}
+    p = provider(MODEL, reasoning={"experimental": {"persistent": {"deadline": "24h"}}},
+                 extra_request_params={"extra_body": values} if overlay == "body" else values)
+    params = p._budget_params(request())
+    wire = {**params, **(params.get("extra_body") or {})}
+    assert wire["reasoning"] == {"effort": "high"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_model,target_model", [
+    ("gpt-5.4", MODEL), ("gpt-6.2-astra", MODEL), (MODEL, "gpt-6.2-astra"),
+])
+@pytest.mark.parametrize("overlay", ["top", "body"])
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_expert_model_override_cannot_leak_compacted_history(source_model, target_model, overlay, scoped):
+    from amplifier_module_provider_openai.compaction import compacted_message
+
+    calls = []
+
+    def handler(outgoing):
+        calls.append((outgoing.url.path, json.loads(outgoing.content)))
+        if outgoing.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 1})
+        from tests.test_configuration_updates import response_body
+        return httpx.Response(200, json={**response_body(), "model": target_model})
+
+    async with AsyncOpenAI(
+        api_key="offline", max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False),
+    ) as client:
+        p = OpenAIProvider(client=client, config={
+            "default_model": source_model, "use_streaming": False, "max_retries": 0,
+        })
+        window = [{"type": "compaction", "id": "cmp1", "encrypted_content": "old-model-opaque"}]
+        carrier = compacted_message(
+            source_model, window, scope=p._standalone_compaction_scope() if scoped else None,
+        )
+        values = {"model": target_model}
+        p.extra_request_params = {"extra_body": values} if overlay == "body" else values
+        req = ChatRequest(messages=[Message(**carrier), Message(role="user", content="continue")])
+        before = req.model_dump()
+        with pytest.raises(llm_errors.InvalidRequestError, match="compacted history"):
+            await p.complete(req)
+        assert req.model_dump() == before
+    assert calls == []
