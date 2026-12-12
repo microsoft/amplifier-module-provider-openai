@@ -120,6 +120,15 @@ _GPT5_TAGS: tuple[str, ...] = (
     "json_mode",
     "vision",
 )
+_FAST_CHEAP_TAGS: tuple[str, ...] = ("fast", "cheap")
+_GPT5_FAST_TAGS: tuple[str, ...] = _GPT5_TAGS + _FAST_CHEAP_TAGS
+_GPT4_FAST_MODELS = frozenset({"gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o-mini"})
+_DATED_SUFFIX_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+
+def _is_fast_cheap_gpt5(model_id: str) -> bool:
+    """Return True for lightweight GPT-5 family tiers (-mini, -nano, -luna)."""
+    return _DATED_SUFFIX_RE.sub("", model_id).endswith(("-mini", "-nano", "-luna"))
 
 
 @dataclass(frozen=True)
@@ -345,10 +354,23 @@ _EXACT_CAPABILITIES = {
         for model in ("gpt-5", "gpt-5-2025-08-07")
     },
     **{
-        model: replace(_MODERN_CAPABILITIES, family=model)
+        model: replace(
+            _MODERN_CAPABILITIES,
+            family=model,
+            capability_tags=(
+                _GPT5_FAST_TAGS if model == "gpt-6-luna" else _GPT5_TAGS
+            ),
+        )
         for model in GPT_6_MODELS
     },
-    **{model: _MODERN_CAPABILITIES for model in GPT_5_6_MODELS},
+    **{
+        model: (
+            replace(_MODERN_CAPABILITIES, capability_tags=_GPT5_FAST_TAGS)
+            if model == "gpt-5.6-luna"
+            else _MODERN_CAPABILITIES
+        )
+        for model in GPT_5_6_MODELS
+    },
     "gpt-5.4": replace(
         _MODERN_CAPABILITIES, max_input_tokens=None,
         supports_in_memory_retention=True,
@@ -365,6 +387,7 @@ _EXACT_CAPABILITIES = {
         _MODERN_CAPABILITIES,
         context_window=400_000,
         max_input_tokens=272_000,
+        capability_tags=_GPT5_FAST_TAGS,
         long_context_pricing_threshold=None,
         supports_in_memory_retention=True,
     ),
@@ -463,12 +486,13 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
             default_reasoning_effort=None,
             supports_vision=True,
             supports_streaming=True,
-            capability_tags=("tools", "streaming", "json_mode", "vision", "fast"),
+            capability_tags=("tools", "streaming", "json_mode", "vision", "fast", "cheap"),
             supports_native_apply_patch=False,  # confirmed: bare "gpt-5-mini" (gpt-5.0 gen) rejected
         )
 
     if family == "gpt-5":
         major, minor = _parse_gpt5_version(model_id)
+        gpt5_tags = _GPT5_FAST_TAGS if _is_fast_cheap_gpt5(model_id) else _GPT5_TAGS
 
         # Default-True-with-named-exclusions native apply_patch support —
         # empirical, live-API basis. See ModelCapabilities.
@@ -507,7 +531,7 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
                 default_reasoning_effort=None,
                 supports_vision=True,
                 supports_streaming=True,
-                capability_tags=_GPT5_TAGS,
+                capability_tags=gpt5_tags,
                 long_context_pricing_threshold=None,
                 supports_in_memory_retention=False,  # 5.5 default is "24h", "in_memory" rejected
                 supports_native_apply_patch=supports_apply_patch,
@@ -525,7 +549,7 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
                 default_reasoning_effort=None,
                 supports_vision=True,
                 supports_streaming=True,
-                capability_tags=_GPT5_TAGS,
+                capability_tags=gpt5_tags,
                 long_context_pricing_threshold=272_000,
                 supports_in_memory_retention=False,
                 supports_native_apply_patch=supports_apply_patch,
@@ -542,7 +566,7 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
                 default_reasoning_effort=None,
                 supports_vision=True,
                 supports_streaming=True,
-                capability_tags=_GPT5_TAGS,
+                capability_tags=gpt5_tags,
                 long_context_pricing_threshold=272_000,
                 supports_native_apply_patch=supports_apply_patch,
                 supports_native_computer_use=supports_computer_use,
@@ -557,7 +581,7 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
                 default_reasoning_effort=None,
                 supports_vision=True,
                 supports_streaming=True,
-                capability_tags=_GPT5_TAGS,
+                capability_tags=gpt5_tags,
                 supports_native_apply_patch=supports_apply_patch,
             )
 
@@ -575,7 +599,7 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
             default_reasoning_effort="medium",
             supports_vision=True,
             supports_streaming=True,
-            capability_tags=_GPT5_TAGS,
+            capability_tags=gpt5_tags,
         )
 
     # unknown — every OTHER capability (context_window, max_output_tokens,
@@ -602,6 +626,12 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
     #     boundary, per explicit product direction to default-optimistic and
     #     only exclude proven failures.
     if model_id.startswith("gpt-4"):
+        if _DATED_SUFFIX_RE.sub("", model_id) in _GPT4_FAST_MODELS:
+            return ModelCapabilities(
+                family="unknown",
+                capability_tags=("tools", "streaming", "json_mode", "fast", "cheap"),
+                supports_native_apply_patch=False,
+            )
         return ModelCapabilities(family="unknown", supports_native_apply_patch=False)
 
     return ModelCapabilities(family="unknown")

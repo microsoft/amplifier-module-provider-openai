@@ -3123,15 +3123,6 @@ class OpenAIProvider:
                 and self.name == "openai" and self._has_standard_openai_endpoint()
                 else {}
             ),
-            # Exact provider-owned candidates, not account availability or a
-            # capability/cost guarantee. Consumers must intersect live inventory.
-            # Custom selectors and adapted providers retain their own policy.
-            "purpose_recommendations": (
-                {"prompt-suggestions": ["gpt-6-luna"]}
-                if self._use_default_recommendations
-                and self.name == "openai" and self._uses_standard_openai_endpoint()
-                else {}
-            ),
             "unfiltered": {},
             "override": "replace",
         }
@@ -3276,13 +3267,17 @@ class OpenAIProvider:
                 # ModelInfo requires integers. Zero means unknown here, not an
                 # inference limit. Never advertise guessed capabilities/defaults
                 # for future endpoint IDs or borrow their alias's metadata.
+                # Preserve explicit lightweight trait tags (e.g. gpt-4*-mini/nano).
+                unknown_tags = [
+                    tag for tag in caps.capability_tags if tag in {"fast", "cheap"}
+                ]
                 models.append(
                     ModelInfo(
                         id=model_id,
                         display_name=display_name,
                         context_window=0,
                         max_output_tokens=0,
-                        capabilities=[],
+                        capabilities=unknown_tags,
                         defaults=lifecycle,
                     )
                 )
