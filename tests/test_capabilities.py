@@ -136,6 +136,7 @@ class TestGPT5MiniFamily:
             "json_mode",
             "vision",
             "fast",
+            "cheap",
         )
 
     def test_gpt_5_0_mini(self):
@@ -307,3 +308,64 @@ class TestDetectFamily:
 
     def test_unknown_model(self):
         assert _detect_family("claude-3-opus") == "unknown"
+
+
+class TestFastCheapCapabilityTags:
+    """Verify fast/cheap capability tags on lightweight vs. flagship models."""
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.6-luna-2026-07-09",
+            "gpt-5.4-mini",
+            "gpt-5.4-mini-2026-03-17",
+            "gpt-5.4-nano",
+            "gpt-5.4-nano-2026-03-17",
+            "gpt-5-mini",
+            "gpt-5-mini-2025-08-07",
+            "gpt-5.0-mini",
+            "gpt-5-nano",
+            "gpt-5-nano-2025-08-07",
+            "gpt-4.1-mini",
+            "gpt-4.1-mini-2025-04-14",
+            "gpt-4.1-nano",
+            "gpt-4o-mini",
+            "gpt-4o-mini-2024-07-18",
+        ],
+    )
+    def test_lightweight_models_have_fast_and_cheap_tags(self, model_id):
+        caps = get_capabilities(model_id)
+        assert "fast" in caps.capability_tags
+        assert "cheap" in caps.capability_tags
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-5.4",
+            "gpt-5.4-pro",
+            "gpt-5.2",
+            "gpt-5",
+            "gpt-4.1",
+            "gpt-4o",
+            "o3",
+            "o4-mini",
+        ],
+    )
+    def test_flagship_and_non_lightweight_models_omit_fast_and_cheap_tags(self, model_id):
+        caps = get_capabilities(model_id)
+        assert "fast" not in caps.capability_tags
+        assert "cheap" not in caps.capability_tags
