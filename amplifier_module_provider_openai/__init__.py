@@ -1132,6 +1132,8 @@ _CONSUMED_CONFIG_KEYS: frozenset[str] = frozenset(
         "base_url",
         "default_model",
         "max_output_tokens",
+        "context_window",
+        "supports_vision",
         "temperature",
         "reasoning",
         "reasoning_effort",
@@ -1415,6 +1417,20 @@ class OpenAIProvider:
         self.max_output_tokens = _read_renamed_config(
             self.config, "max_output_tokens", "max_tokens"
         )
+        _ctx_raw = self.config.get("context_window")
+        self._configured_context_window: int | None = (
+            _ctx_raw
+            if type(_ctx_raw) is int and _ctx_raw > 0
+            else None
+        )
+        self.supports_vision: bool | None = (
+            _parse_config_bool(
+                "supports_vision", self.config["supports_vision"], False
+            )
+            if "supports_vision" in self.config
+            else None
+        )
+        self._endpoint_model_metadata: dict[str, dict[str, Any]] = {}
         self.temperature = self.config.get(
             "temperature", None
         )  # None = not sent (some models don't support it)
@@ -1491,11 +1507,16 @@ class OpenAIProvider:
         )  # Legacy date-only option; never meant "all model families".
         configured_filters = self.config.get("model_filters")
         self._use_default_recommendations = configured_filters is None
-        self._model_filters = (
-            ModelFilters(("gpt-6*",), (), self.hide_dated_models, hide_shutdown=True)
-            if configured_filters is None
-            else ModelFilters.parse(configured_filters)
-        )
+        if configured_filters is not None:
+            self._model_filters = ModelFilters.parse(configured_filters)
+        elif self._is_local_endpoint():
+            self._model_filters = ModelFilters(
+                ("*",), (), hide_dated=False, hide_shutdown=False
+            )
+        else:
+            self._model_filters = ModelFilters(
+                ("gpt-6*",), (), self.hide_dated_models, hide_shutdown=True
+            )
 
         # Prompt-caching hint parameters (Responses API top-level fields).
         # All three default to None = "don't send the field, use OpenAI's
@@ -1529,9 +1550,12 @@ class OpenAIProvider:
         # explicit `None` in config is preserved as "let OpenAI pick the
         # model default" rather than overridden. Empty string is coerced to
         # None to match the established UI-form pattern.
-        _retention = self.config.get(
-            "prompt_cache_retention", DEFAULT_PROMPT_CACHE_RETENTION
-        )
+        if "prompt_cache_retention" in self.config:
+            _retention = self.config.get("prompt_cache_retention")
+        elif self._is_local_endpoint():
+            _retention = None
+        else:
+            _retention = DEFAULT_PROMPT_CACHE_RETENTION
         self.prompt_cache_retention: str | None = _retention if _retention else None
         # prompt_cache_options (GPT-5.6): {"mode": "implicit"|"explicit", "ttl": "30m"}.
         # Keep implicit caching for requests without eligible tool results.
@@ -1889,26 +1913,29 @@ class OpenAIProvider:
                 provider=self.name,
             )
         caps = get_capabilities(model)
+        context_window, max_output_ceiling, default_output = self._effective_model_limits(
+            model
+        )
         # Direct SDK callers may omit an output cap. Reserve the model's full
         # advertised output capability without changing their wire parameters.
         output = params.get(
-            "max_output_tokens", caps.max_output_tokens or DEFAULT_MAX_TOKENS
+            "max_output_tokens", default_output or DEFAULT_MAX_TOKENS
         )
         if isinstance(output, bool) or not isinstance(output, int) or output < 0:
             raise kernel_errors.ContextLengthError(
                 "OpenAI request budget requires a nonnegative integer max_output_tokens.",
                 provider=self.name,
             )
-        if caps.max_output_tokens and output > caps.max_output_tokens:
+        if max_output_ceiling and output > max_output_ceiling:
             raise kernel_errors.ContextLengthError(
                 f"OpenAI max_output_tokens={output} exceeds the model output "
-                f"ceiling ({caps.max_output_tokens}, model={model}).",
+                f"ceiling ({max_output_ceiling}, model={model}).",
                 provider=self.name,
             )
         # Total context, independent input ceiling and price threshold are
         # different constraints. Output consumes total context, not the input
         # ceiling or the standard-price threshold.
-        allowance = caps.context_window - output
+        allowance = context_window - output
         if caps.max_input_tokens is not None:
             allowance = min(allowance, caps.max_input_tokens)
         if not self.enable_long_context and caps.long_context_pricing_threshold:
@@ -1917,7 +1944,7 @@ class OpenAIProvider:
         if allowance <= 0:
             raise kernel_errors.ContextLengthError(
                 "OpenAI request has no input allowance after its output reserve "
-                f"(model={model}, context={caps.context_window}, output={output}).",
+                f"(model={model}, context={context_window}, output={output}).",
                 provider=self.name,
             )
         return allowance
@@ -1977,8 +2004,10 @@ class OpenAIProvider:
         ratio, previous_bytes, previous_gross = observation
         estimated = math.ceil(serialized_bytes * max(ratio, 0.25) * 1.10)
         if serialized_bytes > previous_bytes:
+            delta_rate = max(ratio * 1.10, 0.55)
             estimated = max(
-                estimated, previous_gross + (serialized_bytes - previous_bytes)
+                estimated,
+                previous_gross + math.ceil((serialized_bytes - previous_bytes) * delta_rate),
             )
         return estimated, serialized_bytes
 
@@ -2042,6 +2071,53 @@ class OpenAIProvider:
             )
         except ValueError:
             return False
+
+    def _is_local_endpoint(self) -> bool:
+        """Whether this provider targets a local loopback endpoint."""
+        if self._client is not None:
+            endpoint = getattr(self._client, "base_url", None)
+        else:
+            endpoint = self.base_url or os.environ.get("OPENAI_BASE_URL")
+        if endpoint is None:
+            return False
+        try:
+            parsed = urlparse(str(endpoint))
+            return (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
+        except ValueError:
+            return False
+
+    def _effective_model_limits(self, model: str) -> tuple[int, int | None, int]:
+        """Return (context_window, max_output_ceiling, default_output_tokens) for *model*."""
+        caps = get_capabilities(model)
+        if caps.family != "unknown":
+            return caps.context_window, caps.max_output_tokens, caps.max_output_tokens
+        endpoint_meta = self._endpoint_model_metadata.get(model, {})
+        context_window = (
+            self._configured_context_window
+            or endpoint_meta.get("context_window")
+            or caps.context_window
+        )
+        endpoint_max_out = endpoint_meta.get("max_output_tokens") or None
+        if endpoint_max_out:
+            return context_window, endpoint_max_out, endpoint_max_out
+        if not self._has_standard_openai_endpoint():
+            bounded_default = min(16_384, max(1024, context_window // 4))
+            return context_window, None, bounded_default
+        return context_window, caps.max_output_tokens, caps.max_output_tokens
+
+    def _chat_image_qualification(self, model: str) -> tuple[bool, bool]:
+        """Return (qualified, vision_override) for chat-image projection."""
+        if self.name == "openai" and self._has_standard_openai_endpoint():
+            return True, False
+        if self.name == "openai" and not self._has_standard_openai_endpoint():
+            if self.supports_vision is True:
+                return True, True
+            endpoint_caps = self._endpoint_model_metadata.get(model, {}).get(
+                "capabilities", []
+            )
+            if "vision" in endpoint_caps:
+                return True, True
+        return False, False
 
     def _resolve_request_model(self, request: ChatRequest, override: str | None = None) -> str:
         return override or request.model or self.default_model
@@ -2261,8 +2337,9 @@ class OpenAIProvider:
             else:
                 max_tokens = kwargs.get("max_tokens", self.max_output_tokens)
                 if max_tokens is None:
+                    _, _, default_output = self._effective_model_limits(model_name)
                     max_tokens = (
-                        get_capabilities(model_name).max_output_tokens
+                        default_output
                         or DEFAULT_MAX_TOKENS
                     )
                 params["max_output_tokens"] = max_tokens
@@ -2568,12 +2645,14 @@ class OpenAIProvider:
         # Membership is repeated across historical calls; do not consume the
         # generator per call or require escaped roster names to be hashable.
         history_ordinary_names = tuple(ordinary_names(history_tools))
+        img_qualified, img_vision_override = self._chat_image_qualification(effective_model)
         request = request.model_copy(update={"messages": [
             Message.model_validate(m) for m in project_chat_images(
                 originals, model=effective_model,
-                qualified=self.name == "openai" and self._has_standard_openai_endpoint(),
+                qualified=img_qualified,
                 native_ids=set(self._native_call_ids) | set(replay), strict_direct=True,
                 ordinary_names=history_ordinary_names,
+                vision_override=img_vision_override,
             )
         ]})
         request, repairs = planner._plan_tool_repairs(request)
@@ -2899,14 +2978,20 @@ class OpenAIProvider:
     def get_info(self) -> ProviderInfo:
         """Get provider metadata."""
         caps = get_capabilities(self.default_model)
-        if self.enable_long_context and caps.long_context_pricing_threshold:
-            reported_context = caps.context_window  # 1,050,000 for GPT-5.4
-        else:
-            reported_context = (
-                caps.long_context_pricing_threshold or caps.context_window
+        if caps.family == "unknown":
+            reported_context, _, reported_max_output = self._effective_model_limits(
+                self.default_model
             )
-        if caps.max_input_tokens is not None:
-            reported_context = min(reported_context, caps.max_input_tokens)
+        else:
+            if self.enable_long_context and caps.long_context_pricing_threshold:
+                reported_context = caps.context_window  # 1,050,000 for GPT-5.4
+            else:
+                reported_context = (
+                    caps.long_context_pricing_threshold or caps.context_window
+                )
+            if caps.max_input_tokens is not None:
+                reported_context = min(reported_context, caps.max_input_tokens)
+            reported_max_output = caps.max_output_tokens
         provider_capabilities = [
             "streaming",
             "tools",
@@ -2934,7 +3019,7 @@ class OpenAIProvider:
                 "temperature": None,
                 "timeout": DEFAULT_TIMEOUT,
                 "context_window": reported_context,
-                "max_output_tokens": caps.max_output_tokens,
+                "max_output_tokens": reported_max_output,
             },
             config_fields=[
                 ConfigField(
@@ -3166,6 +3251,8 @@ class OpenAIProvider:
             if page.get("has_more", False) is not False:
                 raise ValueError("Expected a complete unpaginated model catalog")
             catalog = {}
+            from ._model_listing import extract_endpoint_model_metadata
+
             for row in page["data"]:
                 model_id = row.get("id") if isinstance(row, dict) else None
                 if (
@@ -3175,6 +3262,15 @@ class OpenAIProvider:
                 ):
                     raise ValueError("Expected a nonblank exact model ID")
                 catalog[model_id] = row.get("shutdown_date")
+                meta = extract_endpoint_model_metadata(row)
+                if (
+                    meta["context_window"]
+                    or meta["max_output_tokens"]
+                    or meta["capabilities"]
+                ):
+                    self._endpoint_model_metadata[model_id] = meta
+                else:
+                    self._endpoint_model_metadata.pop(model_id, None)
             return catalog
         except kernel_errors.LLMError:
             raise
@@ -3271,13 +3367,20 @@ class OpenAIProvider:
                 unknown_tags = [
                     tag for tag in caps.capability_tags if tag in {"fast", "cheap"}
                 ]
+                endpoint_meta = self._endpoint_model_metadata.get(model_id, {})
+                reported_caps = list(unknown_tags)
+                for cap in endpoint_meta.get("capabilities", []):
+                    if cap not in reported_caps:
+                        reported_caps.append(cap)
                 models.append(
                     ModelInfo(
                         id=model_id,
                         display_name=display_name,
-                        context_window=0,
-                        max_output_tokens=0,
-                        capabilities=unknown_tags,
+                        context_window=int(endpoint_meta.get("context_window", 0)),
+                        max_output_tokens=int(
+                            endpoint_meta.get("max_output_tokens", 0)
+                        ),
+                        capabilities=reported_caps,
                         defaults=lifecycle,
                     )
                 )
@@ -5299,10 +5402,14 @@ class OpenAIProvider:
         current_replay = replay_calls(messages)
         if project_images:
             messages = project_chat_images(
-                messages, model=model or self.default_model,
-                qualified=self.name == "openai" and self._has_standard_openai_endpoint(),
+                messages,
+                model=model or self.default_model,
+                qualified=self._chat_image_qualification(model or self.default_model)[0],
                 native_ids=set(self._native_call_ids) | set(current_replay),
                 ordinary_names=ordinary_computer_names,
+                vision_override=self._chat_image_qualification(
+                    model or self.default_model
+                )[1],
             )
         openai_messages = []
         canonical_item_ids = set()

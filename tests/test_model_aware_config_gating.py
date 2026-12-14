@@ -598,11 +598,13 @@ def test_known_config_keys_has_no_accidental_overlap_gaps():
     # selector object (model_filters; not a Responses API wire parameter).
     # Audited against every
     # `self.config.get(...)` call site in the constructor and request path.
-    assert len(_CONSUMED_CONFIG_KEYS) == 35
+    assert len(_CONSUMED_CONFIG_KEYS) == 37
     assert "auto_continue" in _CONSUMED_CONFIG_KEYS
     assert "image_generation" in _CONSUMED_CONFIG_KEYS
     assert "decisions" in _CONSUMED_CONFIG_KEYS
     assert "model_filters" in _CONSUMED_CONFIG_KEYS
+    assert "context_window" in _CONSUMED_CONFIG_KEYS
+    assert "supports_vision" in _CONSUMED_CONFIG_KEYS
 
 
 def test_model_filters_are_consumed_locally_without_changing_chat_wire(caplog):

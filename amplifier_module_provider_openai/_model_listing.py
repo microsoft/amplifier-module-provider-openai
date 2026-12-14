@@ -107,3 +107,65 @@ def selector_schema() -> dict:
             },
         },
     }
+
+
+def _positive_int(value: object) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def extract_endpoint_model_metadata(row: Mapping[str, object]) -> dict[str, object]:
+    """Extract explicit endpoint-reported limits and capabilities without guessing."""
+    meta = row.get("meta")
+    meta_map = meta if isinstance(meta, Mapping) else {}
+    top_provider = row.get("top_provider")
+    top_map = top_provider if isinstance(top_provider, Mapping) else {}
+    architecture = row.get("architecture")
+    arch_map = architecture if isinstance(architecture, Mapping) else {}
+
+    context_window = (
+        _positive_int(row.get("context_window"))
+        or _positive_int(row.get("context_length"))
+        or _positive_int(row.get("max_context_length"))
+        or _positive_int(row.get("max_model_len"))
+        or _positive_int(meta_map.get("n_ctx"))
+        or 0
+    )
+    max_output_tokens = (
+        _positive_int(row.get("max_output_tokens"))
+        or _positive_int(row.get("max_completion_tokens"))
+        or _positive_int(top_map.get("max_completion_tokens"))
+        or 0
+    )
+
+    capabilities: list[str] = []
+    input_modalities = arch_map.get("input_modalities")
+    if isinstance(input_modalities, (list, tuple)) and any(
+        isinstance(m, str) and m.lower() == "image" for m in input_modalities
+    ):
+        capabilities.append("vision")
+
+    raw_caps = row.get("capabilities")
+    if isinstance(raw_caps, Mapping):
+        if raw_caps.get("vision") is True and "vision" not in capabilities:
+            capabilities.append("vision")
+        if raw_caps.get("reasoning") is True and "reasoning" not in capabilities:
+            capabilities.append("reasoning")
+        if raw_caps.get("tools") is True and "tools" not in capabilities:
+            capabilities.append("tools")
+    elif isinstance(raw_caps, (list, tuple)):
+        lowered = {c.lower() for c in raw_caps if isinstance(c, str)}
+        if lowered & {"vision", "multimodal"} and "vision" not in capabilities:
+            capabilities.append("vision")
+        if lowered & {"reasoning", "thinking"} and "reasoning" not in capabilities:
+            capabilities.append("reasoning")
+        if (
+            lowered & {"tools", "tool_use", "function_calling"}
+            and "tools" not in capabilities
+        ):
+            capabilities.append("tools")
+
+    return {
+        "context_window": context_window,
+        "max_output_tokens": max_output_tokens,
+        "capabilities": capabilities,
+    }
