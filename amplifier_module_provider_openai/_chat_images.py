@@ -99,6 +99,7 @@ def _error():
 
 def project_messages(
     messages, *, qualified, model, native_ids=(), strict_direct=False, ordinary_names=(),
+    vision_override=False,
 ):
     """Normalize known ToolResult output lists/content envelopes on a copy.
 
@@ -180,13 +181,17 @@ def project_messages(
                         output = [{"type": "text", "text": json.dumps(status)}, *output]
                     result.append({
                         **msg, "role": "tool", "tool_call_id": identity,
-                        "content": _project_blocks(output, qualified, model, tool=True),
+                        "content": _project_blocks(
+                            output, qualified, model, tool=True,
+                            vision_override=vision_override,
+                        ),
                     })
                     results.add(identity)
                     image_ids.add(identity)
                 else:
                     projected.extend(_project_blocks(
                         [block], qualified, model, tool=role == "tool", role=role,
+                        vision_override=vision_override,
                     ))
             if projected or not content:
                 msg["content"] = projected
@@ -253,12 +258,16 @@ def project_messages(
     return result
 
 
-def _project_blocks(blocks, qualified, model, *, tool=False, role="user"):
+def _project_blocks(
+    blocks, qualified, model, *, tool=False, role="user", vision_override=False
+):
     out = []
     for block in blocks:
         if block.get("type") != "image":
             out.append(block)
-        elif role not in ("user", "tool") or not qualified or not known_vision(model):
+        elif role not in ("user", "tool") or not qualified or not (
+            vision_override or known_vision(model)
+        ):
             marker = (
                 "[Image omitted: selected model does not support vision.]"
                 if tool and not get_capabilities(model).supports_vision else UNAVAILABLE
