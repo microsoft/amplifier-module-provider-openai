@@ -232,7 +232,8 @@ def test_explicit_context_window_and_calibrated_delta_estimate_for_local_model()
     assert decision["estimated_input_tokens"] >= 28191 + math.ceil((large_bytes - small_bytes) * 0.55)
 
 
-def test_custom_endpoint_falls_back_from_native_apply_patch_to_function_tool():
+def test_custom_endpoint_falls_back_from_native_apply_patch_to_function_tool(monkeypatch):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     coordinator = SimpleNamespace(
         get_capability=lambda key: "native" if key == "apply_patch.engine" else None
     )
@@ -241,8 +242,12 @@ def test_custom_endpoint_falls_back_from_native_apply_patch_to_function_tool():
         description="Apply a patch",
         parameters={
             "type": "object",
-            "properties": {"path": {"type": "string"}, "diff": {"type": "string"}},
-            "required": ["path"],
+            "properties": {
+                "type": {"type": "string", "enum": ["create_file", "update_file", "delete_file"]},
+                "path": {"type": "string"},
+                "diff": {"type": "string"},
+            },
+            "required": ["type", "path"],
         },
     )
 
@@ -257,6 +262,28 @@ def test_custom_endpoint_falls_back_from_native_apply_patch_to_function_tool():
     assert len(local_tools) == 1
     assert local_tools[0]["type"] == "function"
     assert local_tools[0]["name"] == "apply_patch"
+
+    # Two-turn replay without metadata must stay function_call / function_call_output on custom endpoints
+    replay_items = local_provider._convert_messages(
+        [
+            {"role": "user", "content": "update foo.py"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_call",
+                        "id": "call_patch_1",
+                        "name": "apply_patch",
+                        "input": {"type": "update_file", "path": "foo.py", "diff": "@@ -1 +1 @@\n-a\n+b"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_patch_1", "content": "ok"},
+        ]
+    )
+    assert any(item.get("type") == "function_call" and item.get("name") == "apply_patch" for item in replay_items)
+    assert any(item.get("type") == "function_call_output" and item.get("call_id") == "call_patch_1" for item in replay_items)
+    assert not any(item.get("type") in ("apply_patch_call", "apply_patch_call_output") for item in replay_items)
 
     # Standard OpenAI endpoint keeps native {"type": "apply_patch"} for supported models
     cloud_provider = OpenAIProvider(

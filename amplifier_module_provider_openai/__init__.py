@@ -5774,6 +5774,7 @@ class OpenAIProvider:
                                     }
                                     if (
                                         tc_name == "apply_patch"
+                                        and self._has_standard_openai_endpoint()
                                         and tc_input.get("type") in _native_op_types
                                     ):
                                         # Restore as native apply_patch_call so the output
@@ -5910,6 +5911,7 @@ class OpenAIProvider:
                                         )
                                     elif (
                                         tc_name == "apply_patch"
+                                        and self._has_standard_openai_endpoint()
                                         and tc_input.get("type") in _native_op_types
                                     ):
                                         # Restore as native apply_patch_call so the output
