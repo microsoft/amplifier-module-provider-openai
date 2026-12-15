@@ -622,6 +622,10 @@ _CONTEXT_OVERFLOW_MESSAGE_MARKERS = (
     "too many tokens",
     "maximum context",
     "exceeds the context window",
+    "exceeds the available context size",
+    "exceeds the context size",
+    "exceeds context size",
+    "exceeds available context",
 )
 
 # Every input-item envelope that answers a server-side call, paired by call_id.
@@ -6326,20 +6330,26 @@ class OpenAIProvider:
                     continue
 
                 # Special handling for apply_patch with native engine — but only
-                # for models confirmed to support OpenAI's native apply_patch tool
-                # type. Sending {"type": "apply_patch"} to an unsupported model
-                # (e.g. gpt-5-mini) causes the API to reject the request outright:
-                # "Tool 'apply_patch' is not supported with gpt-5-mini". Fall back
-                # to the already-supported function-tool shape in that case.
+                # on standard OpenAI endpoints and for models confirmed to
+                # support OpenAI's native apply_patch tool type. Sending
+                # {"type": "apply_patch"} to an unsupported model (e.g.
+                # gpt-5-mini) or a non-OpenAI Responses server (e.g. llama.cpp)
+                # causes the server to reject or skip the tool. Fall back to the
+                # already-supported function-tool shape in those cases.
                 if tool.name == "apply_patch" and self._apply_patch_native:
-                    if get_capabilities(resolved_model).supports_native_apply_patch:
+                    if (
+                        self._has_standard_openai_endpoint()
+                        and get_capabilities(resolved_model).supports_native_apply_patch
+                    ):
                         openai_tools.append({"type": "apply_patch"})
                         continue
                     self._assembly_log(
                         "info",
-                        "[PROVIDER] Model %s does not support native apply_patch; "
+                        "[PROVIDER] %s does not support native apply_patch; "
                         "falling back to function-tool mode for this request.",
-                        resolved_model,
+                        resolved_model
+                        if self._has_standard_openai_endpoint()
+                        else f"Custom endpoint for {resolved_model}",
                     )
 
                 # Responses normalizes an omitted `strict` field to strict mode,
