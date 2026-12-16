@@ -842,9 +842,12 @@ class NativeResponsesProvider(NativeCheckpointMixin, OpenAIProvider):
         self._native_request_attempted = False
         self._native_current_async_calls = set()
         self._request_messages = [
-            m.model_dump()
-            for m in request.messages
-            if m.role in {"developer", "user", "assistant", "tool"}
+            *self._cached_developer_prefix_messages(request, planned_model),
+            *(
+                m.model_dump()
+                for m in request.messages
+                if m.role in {"developer", "user", "assistant", "tool"}
+            ),
         ]
         token = NATIVE_REQUEST.set(self)
         billing_token = NATIVE_BILLING.set({
