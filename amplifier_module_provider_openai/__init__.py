@@ -50,12 +50,15 @@ from openai import AsyncOpenAI
 from pydantic import ValidationError
 
 from ._capabilities import (
+    GPT_6_2_MODELS,
+    GPT_6_3_MODELS,
     GPT_6_MODELS,
     LONG_CONTEXT_MODEL_PATTERN,
     get_capabilities,
     get_known_context_window,
     get_request_policy,
 )
+_CACHED_DEVELOPER_PREFIX_MODELS: frozenset[str] = GPT_6_2_MODELS | GPT_6_3_MODELS
 from ._capabilities import (
     GPT_6_SOL_LUNA_MODELS as GPT_6_SOL_LUNA_MODELS,
 )
@@ -2294,18 +2297,31 @@ class OpenAIProvider:
             conversation = [
                 m for m in message_list if m.role in ("user", "assistant", "tool")
             ]
-            instructions = (
-                "\n\n".join(
-                    instruction_text(m.model_dump()["content"]) for m in system_msgs
-                )
-                if system_msgs
-                else None
+            model_name = self._resolve_request_model(request, kwargs.get("model"))
+            stable_system_text, instructions = self._partition_system_messages(
+                system_msgs, model_name
+            )
+            # Route stable GPT-6.2/6.3 system text through `messages` as a
+            # cached developer prefix item so stateless calls place it at
+            # input[0] (cacheable per OpenAI GPT-6.2+ prompt caching docs) and
+            # NativeResponsesProvider deduplicates it automatically across
+            # `previous_response_id` continuations.
+            prefix_msgs: list[dict[str, Any]] = (
+                [
+                    {
+                        "role": "system",
+                        "content": stable_system_text,
+                        "metadata": {"_cached_developer_prefix": True},
+                    }
+                ]
+                if stable_system_text
+                else []
             )
             messages = [
+                *prefix_msgs,
                 *(m.model_dump() for m in developer_msgs),
                 *(m.model_dump() for m in conversation),
             ]
-            model_name = self._resolve_request_model(request, kwargs.get("model"))
             from .neutral_computer import ordinary_names
 
             history_tools = self.extra_request_params.get(
@@ -2592,6 +2608,69 @@ class OpenAIProvider:
                     self._extra_params_warned_keys,
                     self._astra_legacy_retention_warned,
                 ) = saved_state
+
+    @staticmethod
+    def _partition_system_messages(
+        system_msgs: list[Any], model_name: str
+    ) -> tuple[str | None, str | None]:
+        """Partition system messages into (cached_developer_prefix, top_level_instructions).
+
+        On GPT-6.2/6.3, top-level ``instructions`` is appended after ``input``
+        and billed uncached, so stable system messages belong at ``input[0]``
+        as a ``role: "developer"`` item while ``metadata={"turn_scoped": True}``
+        system messages use ``instructions``. Older models keep all system
+        messages in top-level ``instructions``.
+        """
+        if model_name in _CACHED_DEVELOPER_PREFIX_MODELS:
+            stable_system_msgs = []
+            turn_scoped_system_msgs = []
+            for m in system_msgs:
+                meta = getattr(m, "metadata", None)
+                if isinstance(meta, dict) and meta.get("turn_scoped") is True:
+                    turn_scoped_system_msgs.append(m)
+                else:
+                    stable_system_msgs.append(m)
+            stable_text = (
+                "\n\n".join(
+                    instruction_text(m.model_dump()["content"])
+                    for m in stable_system_msgs
+                )
+                if stable_system_msgs
+                else None
+            )
+            instructions = (
+                "\n\n".join(
+                    instruction_text(m.model_dump()["content"])
+                    for m in turn_scoped_system_msgs
+                )
+                if turn_scoped_system_msgs
+                else None
+            )
+            return stable_text or None, instructions or None
+        instructions = (
+            "\n\n".join(
+                instruction_text(m.model_dump()["content"]) for m in system_msgs
+            )
+            if system_msgs
+            else None
+        )
+        return None, instructions or None
+
+    def _cached_developer_prefix_messages(
+        self, request: ChatRequest, model_name: str
+    ) -> list[dict[str, Any]]:
+        """Build the synthetic cached developer prefix item for GPT-6.2/6.3."""
+        system_msgs = [m for m in request.messages if m.role == "system"]
+        stable_text, _ = self._partition_system_messages(system_msgs, model_name)
+        if not stable_text:
+            return []
+        return [
+            {
+                "role": "system",
+                "content": stable_text,
+                "metadata": {"_cached_developer_prefix": True},
+            }
+        ]
 
     def _assemble_initial_responses_params(
         self, request: ChatRequest, **kwargs: Any
@@ -5535,8 +5614,21 @@ class OpenAIProvider:
             role = msg.get("role")
             content = msg.get("content", "")
 
-            # Skip system messages (handled via instructions parameter)
+            # System messages are handled via top-level `instructions`, except
+            # stable GPT-6.2/6.3 prefixes routed here as a cacheable `developer`
+            # item at input[0] (which NativeResponsesProvider also tracks via
+            # `self.seen` so `previous_response_id` continuations never resend it).
             if role == "system":
+                meta = msg.get("metadata")
+                if isinstance(meta, dict) and meta.get("_cached_developer_prefix") is True:
+                    text = instruction_text(content)
+                    if text:
+                        openai_messages.append(
+                            {
+                                "role": "developer",
+                                "content": [{"type": "input_text", "text": text}],
+                            }
+                        )
                 i += 1
                 continue
 

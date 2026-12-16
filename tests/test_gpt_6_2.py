@@ -536,3 +536,152 @@ async def test_accepted_image_union_keeps_gpt62_pixels_diagnostics_and_cost_boun
         assert req.model_dump() == before
     finally:
         await p.client.close()
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_gpt62_places_stable_system_in_first_developer_item_and_turn_scoped_in_instructions(
+    model,
+):
+    """Per OpenAI GPT-6.2+ prompt caching docs, stable system instructions go in
+    input[0] as role='developer' (cacheable), while turn-scoped system messages
+    use top-level instructions (appended after input without mutating prefix)."""
+    p = provider(model)
+    req = ChatRequest(
+        messages=[
+            Message(role="system", content="Stable host guidance"),
+            Message(role="user", content="Hello"),
+            Message(
+                role="system",
+                content="Turn-scoped ephemeral state",
+                metadata={"turn_scoped": True},
+            ),
+        ]
+    )
+    params, _, _ = p._assemble_initial_responses_params(req)
+    assert params["input"][0] == {
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Stable host guidance"}],
+    }
+    assert params["instructions"] == "Turn-scoped ephemeral state"
+
+    # Without turn-scoped system messages, top-level instructions is omitted.
+    req_stable_only = ChatRequest(
+        messages=[
+            Message(role="system", content="Stable host guidance"),
+            Message(role="user", content="Hello"),
+        ]
+    )
+    params2, _, _ = p._assemble_initial_responses_params(req_stable_only)
+    assert params2["input"][0]["role"] == "developer"
+    assert "instructions" not in params2
+
+    # String "false" for turn_scoped is not strictly True and stays in stable prefix;
+    # consecutive turns keep byte-identical input[0].
+    req_turn2 = ChatRequest(
+        messages=[
+            Message(role="system", content="Stable host guidance"),
+            Message(role="system", content="Non-bool flag", metadata={"turn_scoped": "false"}),
+            Message(role="user", content="Hello"),
+            Message(role="assistant", content="Hi"),
+            Message(role="user", content="Follow up"),
+            Message(role="system", content="Turn 2 state", metadata={"turn_scoped": True}),
+        ]
+    )
+    req_turn3 = ChatRequest(
+        messages=[
+            Message(role="system", content="Stable host guidance"),
+            Message(role="system", content="Non-bool flag", metadata={"turn_scoped": "false"}),
+            Message(role="user", content="Hello"),
+            Message(role="assistant", content="Hi"),
+            Message(role="user", content="Follow up"),
+            Message(role="assistant", content="Sure"),
+            Message(role="user", content="Next"),
+            Message(role="system", content="Turn 3 state", metadata={"turn_scoped": True}),
+        ]
+    )
+    p2, _, _ = p._assemble_initial_responses_params(req_turn2)
+    p3, _, _ = p._assemble_initial_responses_params(req_turn3)
+    assert p2["input"][0] == p3["input"][0]
+    assert "Non-bool flag" in p2["input"][0]["content"][0]["text"]
+    assert p2["instructions"] == "Turn 2 state"
+    assert p3["instructions"] == "Turn 3 state"
+
+
+def test_gpt62_native_continuation_does_not_duplicate_developer_prefix():
+    """NativeResponsesProvider sends the cached developer prefix once on turn 1,
+    deduplicates it across previous_response_id continuations, and resets
+    lineage if stable system instructions change."""
+    from amplifier_module_provider_openai.native import (
+        NATIVE_REQUEST,
+        NativeResponsesProvider,
+    )
+
+    p = NativeResponsesProvider.wrap(
+        provider("gpt-6.3-astra"), owner_getter=lambda: None
+    )
+    req1 = ChatRequest(
+        messages=[
+            Message(role="system", content="Stable host guidance"),
+            Message(role="user", content="Turn 1"),
+        ]
+    )
+    req2 = ChatRequest(
+        messages=[
+            Message(role="system", content="Stable host guidance"),
+            Message(role="user", content="Turn 1"),
+            Message(role="assistant", content="Ack"),
+            Message(role="user", content="Turn 2"),
+        ]
+    )
+    req3_changed = ChatRequest(
+        messages=[
+            Message(role="system", content="Updated host guidance"),
+            Message(role="user", content="Turn 1"),
+            Message(role="assistant", content="Ack"),
+            Message(role="user", content="Turn 2"),
+        ]
+    )
+    def _native_msgs(req):
+        return [
+            *p._cached_developer_prefix_messages(req, "gpt-6.3-astra"),
+            *(
+                m.model_dump()
+                for m in req.messages
+                if m.role in {"developer", "user", "assistant", "tool"}
+            ),
+        ]
+
+    token = NATIVE_REQUEST.set(p)
+    try:
+        items1 = p._convert_messages(_native_msgs(req1), model="gpt-6.3-astra")
+        assert items1[0] == {
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Stable host guidance"}],
+        }
+        p.previous_response_id = "resp_turn_1"
+        items2 = p._convert_messages(_native_msgs(req2), model="gpt-6.3-astra")
+        assert p.previous_response_id == "resp_turn_1"
+        assert all(item.get("role") != "developer" for item in items2)
+
+        items3 = p._convert_messages(_native_msgs(req3_changed), model="gpt-6.3-astra")
+        assert p.previous_response_id is None
+        assert items3[0] == {
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Updated host guidance"}],
+        }
+    finally:
+        NATIVE_REQUEST.reset(token)
+
+
+def test_pre_gpt62_retains_top_level_instructions():
+    """Models older than GPT-6.2 keep system messages in top-level instructions."""
+    p = provider("gpt-6-astra")
+    req = ChatRequest(
+        messages=[
+            Message(role="system", content="Stable host guidance"),
+            Message(role="user", content="Hello"),
+        ]
+    )
+    params, _, _ = p._assemble_initial_responses_params(req)
+    assert params["instructions"] == "Stable host guidance"
+    assert params["input"][0]["role"] == "user"
