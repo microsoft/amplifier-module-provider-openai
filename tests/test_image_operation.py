@@ -66,7 +66,7 @@ async def test_legacy_images_also_sends_once(failure):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("controller", ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", None])
+@pytest.mark.parametrize("controller", ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", None])
 @pytest.mark.parametrize("edit", [False, True])
 async def test_responses_uses_distinct_models_bound_account_and_final_image(edit, controller):
     selected = controller or "gpt-6.2-sol"  # fresh provider default
@@ -176,6 +176,10 @@ async def test_images_preserves_documented_exact_model_pins_on_real_sdk(model, e
     ("gpt-image-2.5-flare", "responses", "gpt-6.2", "unsupported_controller"),
     ("gpt-image-2.5-flare", "responses", "gpt-6.2-astra-preview", "unsupported_controller"),
     ("gpt-image-2.5-flare", "responses", "gpt-6.2-sol-2099-01-01", "unsupported_controller"),
+    ("gpt-image-2.5-sunburst", "responses", "gpt-6.3", "unsupported_controller"),
+    ("gpt-image-2.5-sunburst", "responses", "gpt-6.3-astra-preview", "unsupported_controller"),
+    ("gpt-image-2.5-sunburst", "responses", "gpt-6.3-astra-2099-01-01", "unsupported_controller"),
+    ("gpt-image-2.6-sunburst", "responses", "gpt-6.3-astra", "unsupported_model_or_transport"),
     ("gpt-image-2.5-flare", "responses", "gpt-99-sol", "unsupported_controller"),
 ])
 async def test_unqualified_model_transport_combinations_never_create_client(
@@ -192,6 +196,52 @@ async def test_unqualified_model_transport_combinations_never_create_client(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+async def test_gpt_6_3_astra_controller_with_sunburst_responses_roundtrip(edit):
+    sent = []
+
+    def respond(req):
+        sent.append(req)
+        assert req.headers["authorization"] == "Bearer fixture-blue"
+        assert str(req.url) == "https://api.openai.com/v1/responses"
+        payload = json.loads(req.content)
+        assert payload["model"] == "gpt-6.3-astra"
+        tool = payload["tools"][0]
+        assert tool["type"] == "image_generation"
+        assert tool["model"] == "gpt-image-2.5-sunburst"
+        assert tool["action"] == ("edit" if edit else "generate")
+        assert payload["tool_choice"] == {"type": "image_generation"}
+        assert payload["max_tool_calls"] == 1 and payload["parallel_tool_calls"] is False
+        assert payload["store"] is False and payload["stream"] is False
+        body = response()
+        body["model"] = "gpt-6.3-astra"
+        return httpx.Response(200, json=body, headers={"x-request-id": "req-astra-sunburst"})
+
+    async with AsyncOpenAI(
+        api_key="fixture-blue",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    ) as client:
+        provider = OpenAIProvider(api_key="fixture-blue", client=client)
+        item = request(edit=edit, transport="responses")
+        item["selection"]["model"] = "gpt-6.3-astra"
+        item["selection"]["config"]["image_generation"]["model"] = "gpt-image-2.5-sunburst"
+        prepared = await provider.prepare_image_generation(item)
+        assert prepared["supported"] is True and sent == []
+        assert prepared["plan"]["controller"] == "gpt-6.3-astra"
+        assert prepared["plan"]["model"] == "gpt-image-2.5-sunburst"
+        assert prepared["plan"]["transport"] == "responses"
+        result = await provider.generate_image(item, plan=prepared["plan"])
+        assert result["status"] == "completed"
+        assert result["outputs"][0]["data"] == png()
+        assert result["models"] == [
+            {"purpose": "controller", "requested": "gpt-6.3-astra", "resolved": "gpt-6.3-astra"},
+            {"purpose": "image", "requested": "gpt-image-2.5-sunburst", "resolved": None},
+        ]
+        assert result["upstream"]["request_id"] == "req-astra-sunburst"
+        assert len(sent) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, None, 0, "false"])
 async def test_image_model_updates_preserve_saved_opt_out_without_client_creation(enabled):
     provider = OpenAIProvider(api_key="fixture-blue", config={"image_generation": {"enabled": enabled}})
@@ -203,7 +253,7 @@ async def test_image_model_updates_preserve_saved_opt_out_without_client_creatio
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("controller", ["gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("controller", ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"])
 @pytest.mark.parametrize("config", [
     {"image_generation": {"enabled": False}},
     {"base_url": "https://gateway.invalid/v1"},
