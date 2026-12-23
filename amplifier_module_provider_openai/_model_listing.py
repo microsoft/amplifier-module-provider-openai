@@ -1,8 +1,9 @@
 """Provider-local model selectors; no credentials, transport, or Core changes."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from fnmatch import fnmatchcase
 
 # Recommendation policy only, never a capability alias or inference rewrite.
@@ -12,6 +13,125 @@ MODEL_SUPERSESSION = {
     "gpt-6-sol": "gpt-6.2-sol",
     "gpt-6.1-sol": "gpt-6.2-sol",
 }
+
+_GLOB_META = ("*", "?", "[")
+_DATE_RE = re.compile(r"-(\d{4})-(\d{2})-(\d{2})$")
+_PRERELEASE_RE = re.compile(r"(?:^|-)(?:preview|alpha|beta|exp)(?:$|-)")
+_GPT_VERSION_RE = re.compile(
+    r"^(?:gpt|chatgpt)-(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[a-z]?)(?:-|$)"
+)
+_O_SERIES_VERSION_RE = re.compile(r"^o(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-|$)")
+_GENERIC_VERSION_RE = re.compile(r"(?:^|-)(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-|$)")
+_NON_CHAT_TOKENS = frozenset(
+    {
+        "audio",
+        "realtime",
+        "image",
+        "tts",
+        "transcribe",
+        "search",
+        "embedding",
+        "moderation",
+        "whisper",
+        "sora",
+    }
+)
+_NON_CHAT_PHRASE_RE = re.compile(
+    r"(?:^|[-_/:])(?:dall-e|omni-moderation)(?:$|[-_/:])"
+)
+
+
+def is_model_pattern(model_id: str) -> bool:
+    """Return True when ``model_id`` contains glob wildcard characters."""
+    return isinstance(model_id, str) and any(ch in model_id for ch in _GLOB_META)
+
+
+def is_non_chat_model(model_id: str) -> bool:
+    """Return True for non-chat, media, or specialized OpenAI model variants."""
+    if not isinstance(model_id, str) or not model_id:
+        return False
+    lowered = model_id.casefold()
+    if _NON_CHAT_PHRASE_RE.search(lowered):
+        return True
+    tokens = re.split(r"[-_/:]+", lowered)
+    return any(token in _NON_CHAT_TOKENS for token in tokens)
+
+
+def split_snapshot(model_id: str) -> tuple[str, str]:
+    """Separate a real ISO calendar date suffix (-YYYY-MM-DD), never a version."""
+    match = _DATE_RE.search(model_id)
+    if match is None:
+        return model_id, ""
+    year, month, day = (int(part) for part in match.groups())
+    try:
+        date(year, month, day)
+    except ValueError:
+        return model_id, ""
+    return model_id[: match.start()], f"{year:04d}{month:02d}{day:02d}"
+
+
+def is_prerelease_model(model_id: str) -> bool:
+    """Return True when ``model_id`` carries a preview/alpha/beta/exp marker."""
+    return bool(_PRERELEASE_RE.search(model_id.casefold()))
+
+
+def parse_model_version(model_id: str) -> tuple[int, int, int]:
+    """Extract numeric ``(major, minor, patch)`` version from a model ID."""
+    lowered = model_id.casefold()
+    for regex in (_GPT_VERSION_RE, _O_SERIES_VERSION_RE, _GENERIC_VERSION_RE):
+        match = regex.search(lowered)
+        if match is not None:
+            return (
+                int(match.group(1)),
+                int(match.group(2)) if match.group(2) else 0,
+                int(match.group(3)) if match.group(3) else 0,
+            )
+    return (0, 0, 0)
+
+
+def _pattern_match_rank(model_id: str) -> tuple:
+    """Deterministic ranking key for glob pattern matches.
+
+    Prefers:
+      1. stable releases over preview/alpha/beta/exp prereleases
+      2. highest numeric (major, minor, patch) version
+      3. undated base alias over dated snapshot (-YYYY-MM-DD)
+      4. highest calendar snapshot date
+      5. shorter canonical ID, then lexicographic ID for deterministic tie-breaking
+    """
+    lowered = model_id.casefold()
+    base, snapshot = split_snapshot(lowered)
+    prerelease = is_prerelease_model(base)
+    version = parse_model_version(base)
+    return (
+        not prerelease,
+        version,
+        not bool(snapshot),
+        snapshot,
+        -len(model_id),
+        model_id,
+    )
+
+
+def resolve_model_pattern(
+    pattern: str, available_models: Sequence[str]
+) -> str | None:
+    """Select the highest-ranked concrete chat model ID matching glob ``pattern``."""
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    pattern_lower = pattern.casefold()
+    matches = [
+        candidate
+        for candidate in available_models
+        if isinstance(candidate, str)
+        and candidate
+        and not is_model_pattern(candidate)
+        and not is_non_chat_model(candidate)
+        and fnmatchcase(candidate.casefold(), pattern_lower)
+    ]
+    if not matches:
+        return None
+    return max(matches, key=_pattern_match_rank)
 
 
 @dataclass(frozen=True)

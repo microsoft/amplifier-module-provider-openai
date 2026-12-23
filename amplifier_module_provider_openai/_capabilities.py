@@ -10,7 +10,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
+from ._model_listing import is_model_pattern, resolve_model_pattern
+
 __all__ = [
+    "GPT_5_6_MODELS",
     "GPT_6_2_MODELS",
     "GPT_6_3_MODELS",
     "GPT_6_MODELS",
@@ -97,12 +100,24 @@ _REQUEST_POLICIES = {
 }
 
 
+_STATIC_PATTERN_FALLBACK_MODELS: tuple[str, ...] = tuple(
+    sorted(GPT_6_MODELS | GPT_5_6_MODELS)
+)
+
+
+def _resolve_static_pattern(model_id: str) -> str:
+    if is_model_pattern(model_id):
+        resolved = resolve_model_pattern(model_id, _STATIC_PATTERN_FALLBACK_MODELS)
+        if resolved is not None:
+            return resolved
+    return model_id
+
+
 def get_request_policy(model_id: str) -> RequestPolicy:
     """Look up documented IDs only; no prefix or invented-snapshot expansion."""
-    return (
-        _REQUEST_POLICIES.get(model_id, RequestPolicy())
-        if isinstance(model_id, str) else RequestPolicy()
-    )
+    if not isinstance(model_id, str):
+        return RequestPolicy()
+    return _REQUEST_POLICIES.get(_resolve_static_pattern(model_id), RequestPolicy())
 
 def request_reasoning_efforts() -> dict[str, list[str]]:
     """Literal per-request choices for known model IDs, in slider order."""
@@ -432,6 +447,7 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
     Exact model facts take precedence. Legacy family defaults remain below for
     compatible deployment aliases and historical readers, not new qualification.
     """
+    model_id = _resolve_static_pattern(model_id)
     exact = _EXACT_CAPABILITIES.get(model_id)
     if exact is None and model_id.startswith("gpt-5"):
         # Retain historical dated-snapshot capability readers for GPT-5 only.

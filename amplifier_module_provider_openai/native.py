@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from urllib.parse import urlparse
@@ -31,6 +31,7 @@ from . import (
     _RawResponseObject,
 )
 from ._capabilities import get_request_policy
+from ._model_listing import is_model_pattern
 from .native_checkpoint import NativeCheckpointMixin, digest
 
 NATIVE_REQUEST = contextvars.ContextVar("openai_native_request", default=None)
@@ -672,6 +673,24 @@ class NativeResponsesProvider(NativeCheckpointMixin, OpenAIProvider):
             kwargs.get("request_options"),
             {k: v for k, v in kwargs.items() if k != "request_options"},
         )
+        raw_model = options.get("model") or request.model or self.default_model
+        if isinstance(raw_model, str) and is_model_pattern(raw_model):
+            resolved_model = await self._resolve_model_pattern_async(
+                raw_model, strict=True
+            )
+            assert resolved_model is not None
+            options = {**options, "model": resolved_model}
+            if isinstance(kwargs.get("request_options"), Mapping):
+                kwargs = {
+                    **kwargs,
+                    "request_options": {
+                        **kwargs["request_options"],
+                        "model": resolved_model,
+                    },
+                }
+            else:
+                kwargs = {**kwargs, "model": resolved_model}
+        await self._resolve_extra_model_overrides_async(strict=True)
         # Use the same pure final assembler as dispatch, never a parallel model
         # precedence implementation. This view neither counts nor commits state.
         plan = self._native_probe(request, options)
@@ -780,6 +799,14 @@ class NativeResponsesProvider(NativeCheckpointMixin, OpenAIProvider):
                 "Native history belongs to a different owner; explicit recovery is required",
                 provider=self.name, retryable=False,
             )
+        raw_model = kwargs.get("model") or request.model or self.default_model
+        if isinstance(raw_model, str) and is_model_pattern(raw_model):
+            resolved_model = await self._resolve_model_pattern_async(
+                raw_model, strict=True
+            )
+            assert resolved_model is not None
+            kwargs = {**kwargs, "model": resolved_model}
+        await self._resolve_extra_model_overrides_async(strict=True)
         try:
             plan = self._native_probe(request, kwargs)
         except InvalidRequestError as exc:

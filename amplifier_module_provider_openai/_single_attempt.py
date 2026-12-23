@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 import httpx
 from amplifier_core import llm_errors
 
+from ._model_listing import is_model_pattern
+
 CAPABILITY = "completion:single_attempt:v1"
 CAPABILITY_V2 = "completion:single_attempt:v2"
 RECEIPT_KEY = "openai:single_attempt"
@@ -93,6 +95,7 @@ def _plan(provider, request, options, *, version=1):
     if (
         not isinstance(request.model, str)
         or not request.model
+        or is_model_pattern(request.model)
         or not isinstance(request.reasoning_effort, str)
         or not request.reasoning_effort
         or not _integer(request.max_output_tokens)
