@@ -415,3 +415,60 @@ async def test_missing_credentials_typed_without_creating_client():
     with pytest.raises(kernel_errors.AuthenticationError):
         await p.list_models()
     assert p._client is None
+
+
+@pytest.mark.asyncio
+async def test_direct_openai_default_list_models_includes_all_active_gpt6_versions(
+    monkeypatch,
+):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    active_gpt6 = {
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    }
+    payload = {
+        "object": "list",
+        "data": [
+            *[
+                {"id": mid, "object": "model", "created": 1, "owned_by": "openai"}
+                for mid in sorted(active_gpt6)
+            ],
+            {"id": "gpt-6-astra-2026-10-01", "object": "model", "created": 1, "owned_by": "openai"},
+            {"id": "gpt-6.2-sol-2026-11-17", "object": "model", "created": 1, "owned_by": "openai"},
+            {"id": "gpt-6-sol-retired", "object": "model", "created": 1, "owned_by": "openai", "shutdown_date": "2020-01-01"},
+            {"id": "gpt-5.6", "object": "model", "created": 1, "owned_by": "openai"},
+        ],
+    }
+
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)),
+        trust_env=False,
+    )
+    async with AsyncOpenAI(api_key="fixture-key", http_client=http, max_retries=0) as client:
+        p = OpenAIProvider(client=client, config={"max_retries": 0})
+        rows = await p.list_models()
+        assert ids(rows) == active_gpt6
+
+        info = p.get_model_list_info()
+        assert info["default_filters"] == {
+            "include": ["gpt-6*"],
+            "exclude": [],
+            "hide_dated": True,
+            "hide_shutdown": True,
+        }
+        assert info["default_supersession"] == {}
+        assert {
+            track["display_name"]: track["resolved_model"]
+            for track in info["family_tracks"]
+        } == {
+            "Latest Astra": "gpt-6.3-astra",
+            "Latest Sol": "gpt-6.2-sol",
+            "Latest Luna": "gpt-6-luna",
+        }
+    assert http.is_closed

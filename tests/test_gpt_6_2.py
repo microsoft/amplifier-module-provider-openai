@@ -366,8 +366,18 @@ def test_write_lifetime_evidence_is_required_and_old_rates_retained(model):
     assert compute_cost("gpt-6.1-sol", prompt_tokens=100, service_tier="flex") == Decimal(".0001")
 
 
-INVENTORY = [*MODEL_SUPERSESSION, *MODELS, "gpt-6.1-terra", "gpt-6-luna",
-             "gpt-6-future-preview", "gpt-5.6"]
+OLDER_GPT6_MODELS = ("gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol")
+ACTIVE_GPT6_MODELS = (
+    "gpt-6-astra",
+    "gpt-6.2-astra",
+    "gpt-6.3-astra",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+)
+INVENTORY = [*ACTIVE_GPT6_MODELS, "gpt-6-future-preview", "gpt-5.6"]
 
 
 @pytest.mark.asyncio
@@ -384,27 +394,58 @@ async def test_recommendations_are_separate_from_raw_and_custom_inventory(select
         selector is None and configured and configured.get("include") == ["gpt-6*"]
     ):
         expected.remove("gpt-5.6")
-    if direct and selector is None and configured is None:
-        expected -= MODEL_SUPERSESSION.keys()
     assert {row.id for row in rows} == expected
     readback = p.get_model_list_info()
-    assert readback["default_supersession"] == (MODEL_SUPERSESSION if direct and configured is None else {})
-    readback["default_supersession"].clear()
-    assert p.get_model_list_info()["default_supersession"] == (
-        MODEL_SUPERSESSION if direct and configured is None else {})
+    assert MODEL_SUPERSESSION == {}
+    assert readback["default_supersession"] == {}
+    readback["default_supersession"]["gpt-6-astra"] = "mutated"
+    assert p.get_model_list_info()["default_supersession"] == {}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replacement", [None, *MODELS])
-async def test_absent_successor_never_hides_pin_or_synthesizes_replacement(replacement):
+async def test_newer_versions_never_hide_older_gpt6_or_synthesize_replacement(replacement):
     p = provider("gpt-6-astra", base_url=None)
-    inventory = list(MODEL_SUPERSESSION) + ([replacement] if replacement else [])
+    inventory = list(OLDER_GPT6_MODELS) + ([replacement] if replacement else [])
     p._fetch_model_catalog = AsyncMock(return_value=dict.fromkeys(inventory))
-    expected = {mid for mid in inventory if MODEL_SUPERSESSION.get(mid) != replacement or replacement is None}
-    assert {row.id for row in await p.list_models()} == expected
+    assert {row.id for row in await p.list_models()} == set(inventory)
     assert p.default_model == "gpt-6-astra"
     p._fetch_model_catalog = AsyncMock(return_value={})
     assert await p.list_models() == []
+
+
+@pytest.mark.asyncio
+async def test_default_list_models_returns_all_active_gpt6_versions_while_hiding_dated_and_shutdown():
+    p = provider("gpt-6.2-sol", base_url=None)
+    catalog = {
+        **dict.fromkeys(ACTIVE_GPT6_MODELS),
+        "gpt-6-astra-2026-10-01": None,
+        "gpt-6.2-sol-2026-11-17": None,
+        "gpt-6.3-astra-2026-12-01": None,
+        "gpt-6-retired": "2020-01-01",
+        "gpt-5.6": None,
+        "gpt-4o": None,
+    }
+    p._fetch_model_catalog = AsyncMock(return_value=catalog)
+    rows = await p.list_models()
+    assert {row.id for row in rows} == set(ACTIVE_GPT6_MODELS)
+
+    info = p.get_model_list_info()
+    assert info["default_filters"] == {
+        "include": ["gpt-6*"],
+        "exclude": [],
+        "hide_dated": True,
+        "hide_shutdown": True,
+    }
+    assert info["default_supersession"] == {}
+    assert {
+        track["display_name"]: track["resolved_model"]
+        for track in info["family_tracks"]
+    } == {
+        "Latest Astra": "gpt-6.3-astra",
+        "Latest Sol": "gpt-6.2-sol",
+        "Latest Luna": "gpt-6-luna",
+    }
 
 
 @pytest.mark.asyncio

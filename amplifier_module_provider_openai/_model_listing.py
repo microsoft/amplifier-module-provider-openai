@@ -7,12 +7,9 @@ from datetime import date
 from fnmatch import fnmatchcase
 
 # Recommendation policy only, never a capability alias or inference rewrite.
-# Hide an old exact ID only when its exact successor survives the selector.
-MODEL_SUPERSESSION = {
-    "gpt-6-astra": "gpt-6.2-astra",
-    "gpt-6-sol": "gpt-6.2-sol",
-    "gpt-6.1-sol": "gpt-6.2-sol",
-}
+# Empty so all active, non-shutdown, non-dated gpt-6* versions remain selectable
+# alongside family_tracks ("Track latest") options.
+MODEL_SUPERSESSION: dict[str, str] = {}
 
 _GLOB_META = ("*", "?", "[")
 _DATE_RE = re.compile(r"-(\d{4})-(\d{2})-(\d{2})$")
