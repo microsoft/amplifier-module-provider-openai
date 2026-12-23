@@ -188,17 +188,15 @@ this provider default does not alter their tier policy.
 `await provider.list_models()` remains async and returns `list[ModelInfo]`.
 It is the single canonical implementation; the earlier PR141 proposal for a
 separate public `discover_models()` interface is deliberately removed.
-The default view now shows endpoint-returned **`gpt-6*`** IDs, including future
-variants and previews, not a fixed known-model allowlist. GPT-5, o-series and
-deep-research models remain usable through explicit inference selection but are
-not in the default listing. No default, alias or synthetic model is added.
-On direct OpenAI only, this default recommendation view suppresses `gpt-6-astra`
-when `gpt-6.2-astra` is selected from the returned inventory, and `gpt-6-sol` /
-`gpt-6.1-sol` when `gpt-6.2-sol` is selected. Terra 6.1, Luna 6 and future previews
-remain visible. This is not retirement or inference aliasing: old pins, facts and
-prices remain. Explicit call selectors or non-null configured `model_filters`
-(even an explicit copy of the defaults) bypass recommendation supersession.
-Gateways/deployments do not inherit these public-model replacement assumptions.
+The default view now shows endpoint-returned **`gpt-6*`** IDs, including all
+active, non-shutdown, non-dated `gpt-6*` versions as well as future variants and
+previews, not a fixed known-model allowlist. GPT-5, o-series and deep-research
+models remain usable through explicit inference selection but are not in the
+default listing. No default, alias or synthetic model is added. Older active
+`gpt-6*` versions (such as `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6-sol`, and
+`gpt-6.1-sol`) remain visible alongside newer versions and `family_tracks`
+("Track latest") entries. Old pins, facts and prices remain intact.
+Gateways/deployments do not inherit public-OpenAI lifecycle assumptions.
 
 ```python
 await provider.list_models()                 # Frozen provider/config defaults
@@ -243,8 +241,9 @@ means to omit the effort parameter.
 
 Optional local `get_model_list_info()` returns version `1`, `source: "provider-api"`, `filters_keyword`,
 `filters_schema`, effective `default_filters`, `unfiltered: {}`, and
-`override: "replace"`, plus a detached `default_supersession` map (empty for a
-custom configured selector or nonstandard endpoint). Consumers must inspect support before passing keywords;
+`override: "replace"`, plus a detached `default_supersession` map (currently
+empty so all active `gpt-6*` versions remain selectable alongside `family_tracks`).
+Consumers must inspect support before passing keywords;
 this is **not** a Core protocol change or a promise about legacy/other providers.
 `source` advertises fresh strict API-backed listing, not current account access;
 listing failures still raise rather than becoming successful static results.

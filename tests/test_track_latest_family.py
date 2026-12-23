@@ -459,8 +459,10 @@ def test_direct_openai_static_family_tracks_and_reasoning_efforts(
             "source": "static",
         },
     ]
-    # Existing MODEL_SUPERSESSION remains intact.
-    assert info["default_supersession"] == MODEL_SUPERSESSION
+    # MODEL_SUPERSESSION is empty so all active gpt-6* versions remain selectable
+    # alongside family_tracks ("Track latest") options.
+    assert MODEL_SUPERSESSION == {}
+    assert info["default_supersession"] == {}
 
     # request_reasoning_efforts includes track pattern keys matching resolved models
     # AND preserves all concrete keys.
