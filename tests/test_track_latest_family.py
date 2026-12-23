@@ -1491,3 +1491,36 @@ async def test_compact_context_with_glob_pattern_dispatches_resolved_model(
     assert len(api_wire.model_requests) == 1
 
 
+@pytest.mark.asyncio
+async def test_media_request_budget_then_complete_with_per_request_glob_preserves_binding() -> None:
+    """Budgeting then completing a marked media request with request_options={'model': 'gpt-*-sol'} succeeds."""
+    import inspect
+
+    from tests.test_media_request_seams import fixture as media_fixture
+    from tests.test_media_request_seams import request as media_request
+
+    private = media_request(marked=True)
+
+    provider, cap, wires, _ = media_fixture(
+        private,
+        default_model="gpt-6.3-astra",
+    )
+    # Seed live active catalog directly to exercise real media_fixture transport (POST-only).
+    provider._pattern_discovery.active_models = ("gpt-6.1-sol", "gpt-6.3-astra")
+    provider._pattern_discovery.discovered = True
+    provider._pattern_discovery.attempted = True
+    opts = {"model": "gpt-*-sol"}
+    budget_maybe = provider.request_budget(private, context_estimate=100, request_options=opts)
+    budget = await budget_maybe if inspect.isawaitable(budget_maybe) else budget_maybe
+    assert budget is not None
+    assert budget["estimated_input_tokens"] == 12
+
+    response = await provider.complete(private, request_options=opts)
+    assert response.content[0].text == "OK"
+    assert len(cap.calls) >= 2
+    assert all(call_opts == {"model": "gpt-*-sol"} for _, _, call_opts in cap.calls)
+    # Verify both count and send targeted the concrete resolved model.
+    count_bodies = [body for path, body, _ in wires if path.endswith("input_tokens")]
+    send_bodies = [body for path, body, _ in wires if path.endswith("/responses")]
+    assert count_bodies and count_bodies[-1]["model"] == "gpt-6.1-sol"
+    assert send_bodies and send_bodies[-1]["model"] == "gpt-6.1-sol"

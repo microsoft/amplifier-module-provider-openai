@@ -4314,11 +4314,7 @@ class OpenAIProvider:
         if not kwargs.get("single_attempt"):
             raw_model = kwargs.get("model") or request.model or self.default_model
             if isinstance(raw_model, str) and is_model_pattern(raw_model):
-                resolved_model = await self._resolve_model_pattern_async(
-                    raw_model, strict=True
-                )
-                assert resolved_model is not None
-                kwargs = {**kwargs, "model": resolved_model}
+                await self._resolve_model_pattern_async(raw_model, strict=True)
             await self._resolve_extra_model_overrides_async(strict=True)
 
         media_guard = binding(self, request, kwargs)
