@@ -779,12 +779,7 @@ class NativeResponsesProvider(NativeCheckpointMixin, OpenAIProvider):
             request, **options
         )
 
-    async def complete(self, request, **kwargs):
-        kwargs = self._merge_request_options(
-            kwargs.pop("request_options", None), kwargs
-        )
-        owner = self.owner_getter()
-        # Active/uncertain ownership must be checked BEFORE any fallback.
+    def _assert_native_ownership(self, owner):
         if self.owner is not None or self._native_busy:
             raise LLMError(
                 "Native provider already owns a generation",
@@ -799,6 +794,14 @@ class NativeResponsesProvider(NativeCheckpointMixin, OpenAIProvider):
                 "Native history belongs to a different owner; explicit recovery is required",
                 provider=self.name, retryable=False,
             )
+
+    async def complete(self, request, **kwargs):
+        kwargs = self._merge_request_options(
+            kwargs.pop("request_options", None), kwargs
+        )
+        owner = self.owner_getter()
+        # Active/uncertain ownership must be checked BEFORE any async work or fallback.
+        self._assert_native_ownership(owner)
         raw_model = kwargs.get("model") or request.model or self.default_model
         if isinstance(raw_model, str) and is_model_pattern(raw_model):
             resolved_model = await self._resolve_model_pattern_async(
@@ -807,6 +810,11 @@ class NativeResponsesProvider(NativeCheckpointMixin, OpenAIProvider):
             assert resolved_model is not None
             kwargs = {**kwargs, "model": resolved_model}
         await self._resolve_extra_model_overrides_async(strict=True)
+        # Revalidate ownership and lineage after async pattern resolution so two
+        # concurrent completions targeting an uncached pattern cannot both pass
+        # the pre-await check and overwrite each other.
+        owner = self.owner_getter()
+        self._assert_native_ownership(owner)
         try:
             plan = self._native_probe(request, kwargs)
         except InvalidRequestError as exc:

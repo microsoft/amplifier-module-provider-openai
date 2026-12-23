@@ -104,29 +104,33 @@ class _MockOpenAIWire:
         self.model_requests: list[httpx.Request] = []
         self.response_requests: list[dict[str, Any]] = []
         self.count_requests: list[dict[str, Any]] = []
+        self.compact_requests: list[dict[str, Any]] = []
         self.model_responses: deque[Any] = deque()
         self.response_responses: deque[Any] = deque()
         self.count_responses: deque[Any] = deque()
+        self.compact_responses: deque[Any] = deque()
         self.clients: list[AsyncOpenAI] = []
         self._dropped_http_clients: list[Any] = []
         self._model_hook: Any = None
 
         real_async_openai = AsyncOpenAI
+        wire = self
 
-        def _make_client(**kwargs: Any) -> AsyncOpenAI:
-            if not kwargs.get("base_url"):
-                kwargs["base_url"] = "https://api.openai.com/v1"
-            existing = kwargs.pop("http_client", None)
-            if existing is not None:
-                self._dropped_http_clients.append(existing)
-            kwargs["http_client"] = httpx.AsyncClient(
-                transport=httpx.MockTransport(self._handle), trust_env=False
-            )
-            client = real_async_openai(**kwargs)
-            self.clients.append(client)
-            return client
+        class _WiredAsyncOpenAI(real_async_openai):
+            def __new__(cls, **kwargs: Any) -> AsyncOpenAI:
+                if not kwargs.get("base_url"):
+                    kwargs["base_url"] = "https://api.openai.com/v1"
+                existing = kwargs.pop("http_client", None)
+                if existing is not None:
+                    wire._dropped_http_clients.append(existing)
+                kwargs["http_client"] = httpx.AsyncClient(
+                    transport=httpx.MockTransport(wire._handle), trust_env=False
+                )
+                client = real_async_openai(**kwargs)
+                wire.clients.append(client)
+                return client
 
-        monkeypatch.setattr(module, "AsyncOpenAI", _make_client)
+        monkeypatch.setattr(module, "AsyncOpenAI", _WiredAsyncOpenAI)
 
     @staticmethod
     def _coerce(response: Any) -> httpx.Response:
@@ -158,12 +162,52 @@ class _MockOpenAIWire:
             if self.count_responses:
                 return self._coerce(self.count_responses.popleft())
             return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 42})
+        if request.method == "POST" and path.endswith("/responses/compact"):
+            body = json.loads(request.content.decode("utf-8"))
+            self.compact_requests.append(body)
+            if self.compact_responses:
+                return self._coerce(self.compact_responses.popleft())
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmp_test_1",
+                    "object": "response.compaction",
+                    "created_at": 1,
+                    "output": [
+                        {
+                            "id": "cmp_item_1",
+                            "type": "compaction",
+                            "encrypted_content": "enc_test_window",
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                },
+            )
         if request.method == "POST" and path.endswith("/responses"):
             body = json.loads(request.content.decode("utf-8"))
             self.response_requests.append(body)
             if self.response_responses:
                 return self._coerce(self.response_responses.popleft())
-            return httpx.Response(200, json=_response_payload(body["model"]))
+            payload = _response_payload(body["model"])
+            if body.get("stream") is True:
+                created = {**payload, "status": "in_progress", "output": []}
+                events = [
+                    {"type": "response.created", "response": created, "sequence_number": 0},
+                    {"type": "response.completed", "response": payload, "sequence_number": 1},
+                ]
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    text="".join(
+                        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                        for event in events
+                    ),
+                )
+            return httpx.Response(200, json=payload)
         raise AssertionError(f"Unexpected HTTP request: {request.method} {request.url}")
 
     def provider(
@@ -236,6 +280,12 @@ def test_is_model_pattern(model_id: str, expected: bool) -> None:
         ("whisper-1", True),
         ("dall-e-3", True),
         ("sora-2", True),
+        # Legacy completion-only models must be excluded on direct OpenAI.
+        ("gpt-3.5-turbo-instruct", True),
+        ("gpt-3.5-turbo-instruct-0914", True),
+        ("davinci-002", True),
+        ("babbage-002", True),
+        ("text-davinci-003", True),
         # Chat & deep-research models must NOT be falsely excluded (e.g. "search" in "research").
         ("gpt-6.3-astra", False),
         ("gpt-6.2-sol", False),
@@ -584,10 +634,21 @@ def test_sync_capabilities_policy_and_get_info(
     monkeypatch: pytest.MonkeyPatch, pattern: str, expected_concrete: str
 ) -> None:
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    assert get_capabilities(pattern) == get_capabilities(expected_concrete)
-    assert get_request_policy(pattern) == get_request_policy(expected_concrete)
+    # Low-level capability/policy lookups stay exact and never reinterpret
+    # unresolved patterns through OpenAI's static catalog.
+    assert get_capabilities(pattern).family == "unknown"
+    assert get_request_policy(pattern).allowed_efforts is None
 
+    # Provider-level resolution on direct OpenAI resolves patterns cleanly.
     provider = OpenAIProvider(config={"default_model": pattern})
+    assert provider._resolve_model_sync(pattern) == expected_concrete
+    assert get_capabilities(provider._resolve_model_sync(pattern)) == get_capabilities(
+        expected_concrete
+    )
+    assert get_request_policy(
+        provider._resolve_model_sync(pattern)
+    ) == get_request_policy(expected_concrete)
+
     info = provider.get_info()
     assert info.defaults["model"] == expected_concrete
     assert info.defaults["context_window"] == 272_000
@@ -602,6 +663,7 @@ def test_sync_capabilities_policy_and_get_info(
 
 def test_unmatched_pattern_capabilities_and_policy_stay_unknown() -> None:
     assert get_capabilities("gpt-*-nonexistent").family == "unknown"
+    assert get_capabilities("gpt-5.*").family == "unknown"
     assert get_request_policy("gpt-*-nonexistent").allowed_efforts is None
 
 
@@ -1017,4 +1079,415 @@ async def test_native_provider_resolves_glob_and_fails_closed(
     with pytest.raises(kernel_errors.InvalidRequestError) as budget_exc:
         await native.request_budget(_request(model="gpt-*-nonexistent"), context_estimate=100)
     assert budget_exc.value.retryable is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression coverage from PR #173 review findings
+# ---------------------------------------------------------------------------
+
+
+class _FakeNativeSocket:
+    def __init__(self) -> None:
+        self.events: asyncio.Queue[Any] = asyncio.Queue()
+        self.sent: list[dict[str, Any]] = []
+        self.sent_event = asyncio.Event()
+
+    async def send(self, value: str) -> None:
+        self.sent.append(json.loads(value))
+        self.sent_event.set()
+
+    async def recv(self) -> str:
+        return json.dumps(await self.events.get())
+
+    async def close(self) -> None:
+        return None
+
+
+class _FakeNativeOwner:
+    def __init__(self) -> None:
+        from types import SimpleNamespace
+
+        self.config: dict[str, Any] = {}
+        self.pending: deque[Any] = deque()
+        self.context = SimpleNamespace(
+            get_messages=self._get_messages,
+            add_message=self._add_message,
+        )
+        self.runtime = SimpleNamespace(emit=self._emit)
+
+    async def _get_messages(self) -> list[Any]:
+        return []
+
+    async def _add_message(self, _message: Any) -> None:
+        return None
+
+    async def _emit(self, _kind: str, **_data: Any) -> None:
+        return None
+
+    def native_job(self, _identity: str) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_native_provider_concurrent_complete_with_uncached_pattern_rejects_second_and_shares_discovery(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    from amplifier_module_provider_openai.native import NativeResponsesProvider
+
+    catalog_entered = asyncio.Event()
+    release_catalog = asyncio.Event()
+
+    async def delayed_models(_request: httpx.Request) -> httpx.Response | None:
+        catalog_entered.set()
+        await release_catalog.wait()
+        return None
+
+    api_wire._model_hook = delayed_models
+    api_wire.model_responses.append(_models_payload("gpt-6.3-astra", "gpt-6.2-sol"))
+
+    owner = _FakeNativeOwner()
+    socket = _FakeNativeSocket()
+    base = api_wire.provider("gpt-*-astra", use_streaming=True)
+    native = NativeResponsesProvider.wrap(base, owner_getter=lambda: owner)
+    native.socket = socket
+
+    # Discovery state object is shared cleanly between wrapped base and native provider.
+    assert native._pattern_discovery is base._pattern_discovery
+
+    first_task = asyncio.create_task(native.complete(_request("first")))
+    await catalog_entered.wait()
+    # Second concurrent completion enters while the first is awaiting /models.
+    second_task = asyncio.create_task(native.complete(_request("second")))
+    await asyncio.sleep(0)
+
+    # Release /models; first task claims ownership and yields waiting on socket recv.
+    release_catalog.set()
+    await socket.sent_event.wait()
+
+    # Second generation must be rejected cleanly without overwriting active owner.
+    with pytest.raises(kernel_errors.LLMError, match="already owns a generation") as exc_info:
+        await second_task
+    assert exc_info.value.retryable is False
+    assert native.owner is owner
+    assert len(socket.sent) == 1
+    assert socket.sent[0]["model"] == "gpt-6.3-astra"
+
+    # Complete the first generation cleanly.
+    socket.events.put_nowait(
+        {"type": "response.created", "response": {"id": "resp_native_1"}}
+    )
+    socket.events.put_nowait(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_native_1",
+                "model": "gpt-6.3-astra",
+                "output": [
+                    {
+                        "id": "msg_native_1",
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [
+                            {"type": "output_text", "text": "native-ok", "annotations": []}
+                        ],
+                    }
+                ],
+                "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+            },
+        }
+    )
+    first_response = await first_task
+    assert first_response.content[0].text == "native-ok"
+    assert len(api_wire.model_requests) == 1
+    # Discovery flags updated on native are immediately visible on the wrapped base provider.
+    assert base._active_models_discovered is True
+    assert base._pattern_discovery_attempted is True
+    assert base._resolved_model_patterns["gpt-*-astra"] == "gpt-6.3-astra"
+
+
+@pytest.mark.asyncio
+async def test_request_budget_unpinned_glob_on_custom_endpoint_before_discovery(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    # 1. llama-* -> llama-3.3-8b on a custom endpoint before discovery.
+    api_wire.model_responses.append(_models_payload("llama-3.1-8b", "llama-3.3-8b"))
+    llama_provider = api_wire.provider("llama-*", base_url="http://localhost:8080/v1")
+    assert llama_provider._provider_count_available() is False
+
+    decision = llama_provider.request_budget(_request(), context_estimate=100)
+    assert asyncio.iscoroutine(decision)
+    budget = await decision
+    assert budget is not None
+    assert llama_provider._resolved_model_patterns["llama-*"] == "llama-3.3-8b"
+    assert len(api_wire.model_requests) == 1
+
+    # Once pinned, custom-endpoint budgeting stays synchronous with zero extra /models calls.
+    second_budget = llama_provider.request_budget(_request(), context_estimate=100)
+    assert not asyncio.iscoroutine(second_budget)
+    assert isinstance(second_budget, dict)
+    assert len(api_wire.model_requests) == 1
+
+    # 2. gpt-*-astra -> gpt-7-astra on a custom endpoint before discovery.
+    api_wire.model_responses.append(_models_payload("gpt-6.3-astra", "gpt-7-astra"))
+    astra_custom = api_wire.provider("gpt-*-astra", base_url="http://localhost:8080/v1")
+    astra_decision = astra_custom.request_budget(_request(), context_estimate=100)
+    assert asyncio.iscoroutine(astra_decision)
+    astra_budget = await astra_decision
+    assert astra_budget is not None
+    assert astra_custom._resolved_model_patterns["gpt-*-astra"] == "gpt-7-astra"
+
+    # 3. Concrete model on custom endpoint remains synchronous with zero /models calls.
+    concrete_custom = api_wire.provider("llama-3.3-8b", base_url="http://localhost:8080/v1")
+    before_models = len(api_wire.model_requests)
+    concrete_budget = concrete_custom.request_budget(_request(), context_estimate=100)
+    assert not asyncio.iscoroutine(concrete_budget)
+    assert isinstance(concrete_budget, dict)
+    assert len(api_wire.model_requests) == before_models
+
+
+@pytest.mark.asyncio
+async def test_custom_endpoint_preserves_literal_bracket_model_id_and_media_keywords(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    catalog = _models_payload(
+        "claude-opus-4-6[1m]",
+        "qwen2-audio-7b",
+        "llava-image-13b",
+        "llama-3.3-70b-instruct",
+    )
+    api_wire.model_responses.append(catalog)
+    provider = api_wire.provider(
+        "claude-opus-4-6[1m]", base_url="https://gateway.example.invalid/v1"
+    )
+
+    # Literal model ID containing '[' succeeds verbatim in request_budget() and complete().
+    budget_awaitable = provider.request_budget(_request(), context_estimate=50)
+    assert asyncio.iscoroutine(budget_awaitable)
+    budget = await budget_awaitable
+    assert isinstance(budget, dict)
+
+    await provider.complete(_request())
+    assert api_wire.response_requests[-1]["model"] == "claude-opus-4-6[1m]"
+
+    # Custom endpoint does NOT apply OpenAI's non-chat keyword filter.
+    await provider.complete(_request(model="qwen2-*"))
+    await provider.complete(_request(model="llava-*"))
+    await provider.complete(_request(model="llama-*"))
+    assert [req["model"] for req in api_wire.response_requests[-3:]] == [
+        "qwen2-audio-7b",
+        "llava-image-13b",
+        "llama-3.3-70b-instruct",
+    ]
+    assert len(api_wire.model_requests) == 1
+
+    # Also succeeds via mount() with literal '[' model ID as default_model.
+    api_wire.model_responses.append(catalog)
+    coordinator = _FakeCoordinator()
+    cleanup = await mount(
+        coordinator,
+        config={
+            "api_key": "test-key",
+            "base_url": "https://gateway.example.invalid/v1",
+            "default_model": "claude-opus-4-6[1m]",
+            "use_streaming": False,
+            "max_retries": 0,
+        },
+    )
+    assert cleanup is not None
+    try:
+        mounted: OpenAIProvider = coordinator.mounted["providers"]["openai"]
+        assert mounted.default_model == "claude-opus-4-6[1m]"
+        await mounted.complete(_request())
+        assert api_wire.response_requests[-1]["model"] == "claude-opus-4-6[1m]"
+    finally:
+        await cleanup()
+
+
+@pytest.mark.asyncio
+async def test_custom_endpoint_and_empty_live_catalog_do_not_fabricate_astra_capabilities(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    # 1. Custom endpoint with unresolved gpt-*-astra must NOT report Astra's 272k/128k limits.
+    custom = api_wire.provider(
+        "gpt-*-astra",
+        base_url="http://localhost:8080/v1",
+        enable_long_context=True,
+    )
+    custom_info = custom.get_info()
+    assert custom_info.defaults["model"] == "gpt-*-astra"
+    assert custom_info.defaults["context_window"] == 200_000
+    assert custom_info.defaults["max_output_tokens"] == 16_384
+    assert get_capabilities(custom._resolve_model_sync("gpt-*-astra")).family == "unknown"
+    assert get_request_policy(custom._resolve_model_sync("gpt-*-astra")).allowed_efforts is None
+
+    # 2. Direct OpenAI with explicitly empty live catalog must NOT fabricate Astra's 272k/922k limits.
+    api_wire.model_responses.append(_models_payload())
+    direct = api_wire.provider("gpt-*-astra", enable_long_context=True)
+    listed = await direct.list_models()
+    assert listed == []
+    direct_info = direct.get_info()
+    assert direct_info.defaults["model"] == "gpt-*-astra"
+    assert direct_info.defaults["context_window"] == 200_000
+    assert direct_info.defaults["context_window"] not in (272_000, 922_000)
+    assert get_capabilities(direct._resolve_model_sync("gpt-*-astra")).family == "unknown"
+    assert get_request_policy(direct._resolve_model_sync("gpt-*-astra")).allowed_efforts is None
+
+
+@pytest.mark.asyncio
+async def test_custom_endpoint_transient_discovery_failure_is_not_latched(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    api_wire.model_responses.append(httpx.ConnectError("server starting"))
+    api_wire.model_responses.append(_models_payload("llama-3.1-8b", "llama-3.3-8b"))
+
+    provider = api_wire.provider("llama-*", base_url="http://localhost:8080/v1")
+
+    with pytest.raises(kernel_errors.InvalidRequestError) as exc_info:
+        await provider.complete(_request())
+    assert exc_info.value.retryable is False
+    assert provider._pattern_discovery_attempted is False
+    assert len(api_wire.model_requests) == 1
+
+    # Subsequent call retries /models and succeeds once the custom server is up.
+    await provider.complete(_request())
+    assert api_wire.response_requests[-1]["model"] == "llama-3.3-8b"
+    assert len(api_wire.model_requests) == 2
+
+    # Pinned after success -> no further /models requests.
+    await provider.complete(_request())
+    assert len(api_wire.model_requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_direct_openai_excludes_completion_only_models_and_preserves_deep_research(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    assert (
+        resolve_model_pattern(
+            "gpt-*",
+            ["gpt-3.5-turbo-instruct", "gpt-6.2-sol"],
+        )
+        == "gpt-6.2-sol"
+    )
+    assert (
+        resolve_model_pattern(
+            "*",
+            ["gpt-3.5-turbo-instruct", "davinci-002", "babbage-002", "o3-deep-research"],
+        )
+        == "o3-deep-research"
+    )
+    assert (
+        resolve_model_pattern("o4-*", ["o4-mini-deep-research"])
+        == "o4-mini-deep-research"
+    )
+
+    api_wire.model_responses.append(
+        _models_payload(
+            "gpt-3.5-turbo-instruct",
+            "davinci-002",
+            "babbage-002",
+            "o3-deep-research",
+            "o4-mini-deep-research",
+        )
+    )
+    provider = api_wire.provider("gpt-3.5-*")
+    with pytest.raises(kernel_errors.InvalidRequestError) as exc_info:
+        await provider.complete(_request())
+    assert exc_info.value.retryable is False
+    assert api_wire.response_requests == []
+
+
+@pytest.mark.asyncio
+async def test_empty_live_catalog_inference_fails_closed(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    api_wire.model_responses.append(_models_payload())
+    provider = api_wire.provider("gpt-*-astra")
+
+    with pytest.raises(kernel_errors.InvalidRequestError) as exc_info:
+        await provider.complete(_request())
+    assert exc_info.value.retryable is False
+    assert exc_info.value.status_code == 400
+    assert api_wire.response_requests == []
+    assert api_wire.count_requests == []
+
+
+@pytest.mark.asyncio
+async def test_top_level_extra_request_params_model_glob_resolves(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    api_wire.model_responses.append(_models_payload("gpt-6.4-astra", "gpt-6.2-sol"))
+    provider = api_wire.provider(
+        "gpt-6.2-sol",
+        extra_request_params={"model": "gpt-*-astra"},
+    )
+
+    budget_awaitable = provider.request_budget(_request(), context_estimate=50)
+    assert asyncio.iscoroutine(budget_awaitable)
+    budget = await budget_awaitable
+    assert budget is not None
+    assert api_wire.count_requests[-1]["model"] == "gpt-6.4-astra"
+
+    await provider.complete(_request())
+    assert api_wire.response_requests[-1]["model"] == "gpt-6.4-astra"
+    assert len(api_wire.model_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_resolution_shares_single_models_call(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_models(_request: httpx.Request) -> httpx.Response | None:
+        entered.set()
+        await release.wait()
+        return None
+
+    api_wire._model_hook = slow_models
+    api_wire.model_responses.append(_models_payload("gpt-6.4-astra", "gpt-6.3-astra"))
+    provider = api_wire.provider("gpt-*-astra")
+
+    t1 = asyncio.create_task(provider.complete(_request("one")))
+    await entered.wait()
+    t2 = asyncio.create_task(provider.complete(_request("two")))
+    await asyncio.sleep(0)
+    release.set()
+
+    await asyncio.gather(t1, t2)
+    assert len(api_wire.model_requests) == 1
+    assert [req["model"] for req in api_wire.response_requests] == [
+        "gpt-6.4-astra",
+        "gpt-6.4-astra",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_complete_with_glob_pattern_succeeds(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    api_wire.model_responses.append(_models_payload("gpt-6.4-astra", "gpt-6.2-sol"))
+    provider = api_wire.provider("gpt-*-astra", use_streaming=True)
+
+    response = await provider.complete(_request("stream please"))
+    assert response.content[0].text == "ok"
+    assert api_wire.response_requests[-1]["model"] == "gpt-6.4-astra"
+    assert api_wire.response_requests[-1]["stream"] is True
+
+
+@pytest.mark.asyncio
+async def test_compact_context_with_glob_pattern_dispatches_resolved_model(
+    api_wire: _MockOpenAIWire,
+) -> None:
+    api_wire.model_responses.append(_models_payload("gpt-6.3-astra", "gpt-6.2-sol"))
+    provider = api_wire.provider("gpt-*-astra")
+
+    result = await provider.compact_context(_request("compact this", model="gpt-*-astra"))
+    assert result["kind"] == "native"
+    assert len(api_wire.compact_requests) == 1
+    assert api_wire.compact_requests[0]["model"] == "gpt-6.3-astra"
+    assert len(api_wire.model_requests) == 1
+
 

@@ -34,6 +34,9 @@ _NON_CHAT_TOKENS = frozenset(
         "moderation",
         "whisper",
         "sora",
+        "instruct",
+        "davinci",
+        "babbage",
     }
 )
 _NON_CHAT_PHRASE_RE = re.compile(
@@ -54,7 +57,10 @@ def is_non_chat_model(model_id: str) -> bool:
     if _NON_CHAT_PHRASE_RE.search(lowered):
         return True
     tokens = re.split(r"[-_/:]+", lowered)
-    return any(token in _NON_CHAT_TOKENS for token in tokens)
+    return any(
+        token in _NON_CHAT_TOKENS or token.startswith(("davinci", "babbage"))
+        for token in tokens
+    )
 
 
 def split_snapshot(model_id: str) -> tuple[str, str]:
@@ -114,19 +120,27 @@ def _pattern_match_rank(model_id: str) -> tuple:
 
 
 def resolve_model_pattern(
-    pattern: str, available_models: Sequence[str]
+    pattern: str,
+    available_models: Sequence[str],
+    *,
+    filter_non_chat: bool = True,
+    allow_exact_literal: bool = False,
 ) -> str | None:
     """Select the highest-ranked concrete chat model ID matching glob ``pattern``."""
     if not isinstance(pattern, str) or not pattern:
         return None
+    if allow_exact_literal:
+        for candidate in available_models:
+            if isinstance(candidate, str) and candidate == pattern:
+                return candidate
     pattern_lower = pattern.casefold()
     matches = [
         candidate
         for candidate in available_models
         if isinstance(candidate, str)
         and candidate
-        and not is_model_pattern(candidate)
-        and not is_non_chat_model(candidate)
+        and (allow_exact_literal or not is_model_pattern(candidate))
+        and (not filter_non_chat or not is_non_chat_model(candidate))
         and fnmatchcase(candidate.casefold(), pattern_lower)
     ]
     if not matches:

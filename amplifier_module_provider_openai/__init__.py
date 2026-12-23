@@ -24,6 +24,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as installed_package_version
@@ -138,6 +139,17 @@ _FAMILY_TRACK_SPECS: tuple[tuple[str, str, str], ...] = (
     ("gpt-*-sol", "sol", "Latest Sol"),
     ("gpt-*-luna", "luna", "Latest Luna"),
 )
+
+
+@dataclass
+class _PatternDiscoveryState:
+    """Shared mutable pattern-discovery state across provider wrappers."""
+
+    active_models: tuple[str, ...] = ()
+    discovered: bool = False
+    attempted: bool = False
+    resolved_patterns: dict[str, str] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def _installed_openai_supports_native_input_token_count() -> bool:
@@ -1432,14 +1444,12 @@ class OpenAIProvider:
         self.base_url = self.config.get(
             "base_url", None
         )  # Optional custom endpoint (None = OpenAI default)
-        # Live-refreshed active catalog and session-pinned glob pattern caches.
+        # Live-refreshed active catalog and session-pinned glob pattern caches
+        # stored in one shared mutable state object so wrapper copies
+        # (e.g. NativeResponsesProvider.wrap) stay in sync.
         # Initialized before default_model/reasoning_effort validation so sync
         # helpers can resolve glob default_model values cleanly without I/O.
-        self._discovered_active_models: tuple[str, ...] = ()
-        self._active_models_discovered = False
-        self._pattern_discovery_attempted = False
-        self._resolved_model_patterns: dict[str, str] = {}
-        self._pattern_resolution_lock = asyncio.Lock()
+        self._pattern_discovery = _PatternDiscoveryState()
         self.default_model = self.config.get("default_model", DEFAULT_MODEL)
         self._configured_default_model = self.default_model
         # P5: no fixed 4096 default. None = derive per request from the
@@ -1812,7 +1822,9 @@ class OpenAIProvider:
         body = params.get("extra_body")
         body_map = body if isinstance(body, dict) else {}
         for candidate_model in (params.get("model"), body_map.get("model")):
-            if isinstance(candidate_model, str) and is_model_pattern(candidate_model):
+            if isinstance(candidate_model, str) and not self._is_resolved_literal_model(
+                candidate_model
+            ):
                 raise kernel_errors.InvalidRequestError(
                     f"Model pattern {candidate_model!r} matched no available or fallback models.",
                     provider=self.name,
@@ -2172,6 +2184,37 @@ class OpenAIProvider:
             return ()
         return tuple(sorted(GPT_6_MODELS | GPT_5_6_MODELS))
 
+    @property
+    def _discovered_active_models(self) -> tuple[str, ...]:
+        return self._pattern_discovery.active_models
+
+    @property
+    def _active_models_discovered(self) -> bool:
+        return self._pattern_discovery.discovered
+
+    @property
+    def _pattern_discovery_attempted(self) -> bool:
+        return self._pattern_discovery.attempted
+
+    @property
+    def _resolved_model_patterns(self) -> dict[str, str]:
+        return self._pattern_discovery.resolved_patterns
+
+    @property
+    def _pattern_resolution_lock(self) -> asyncio.Lock:
+        return self._pattern_discovery.lock
+
+    def _is_resolved_literal_model(self, model_id: str) -> bool:
+        """Return True when ``model_id`` is a concrete ID or verified verbatim catalog ID."""
+        if not is_model_pattern(model_id):
+            return True
+        if self._pattern_discovery.resolved_patterns.get(model_id) == model_id:
+            return True
+        return (
+            self._pattern_discovery.discovered
+            and model_id in self._pattern_discovery.active_models
+        )
+
     def _record_discovered_catalog(self, catalog: Mapping[str, object]) -> None:
         """Store full active non-shutdown IDs from a successful catalog fetch."""
         from ._lifecycle import is_shutdown
@@ -2182,35 +2225,53 @@ class OpenAIProvider:
             for model_id, reported in catalog.items()
             if not (direct_openai and is_shutdown(model_id, reported=reported))
         ]
-        self._discovered_active_models = tuple(active_ids)
-        self._active_models_discovered = True
+        self._pattern_discovery.active_models = tuple(active_ids)
+        self._pattern_discovery.discovered = True
 
     def _clear_discovered_catalog(self) -> None:
         """Drop any stale live active catalog snapshot after a failed fetch."""
-        self._discovered_active_models = ()
-        self._active_models_discovered = False
+        self._pattern_discovery.active_models = ()
+        self._pattern_discovery.discovered = False
+        self._pattern_discovery.attempted = False
 
     def _resolve_model_sync_or_none(self, model_id: str) -> str | None:
         """Pure/synchronous glob resolution returning None when unmatched.
 
-        Explicit concrete model IDs are returned untouched. Glob patterns consult:
+        Explicit concrete model IDs (and verbatim matches in the discovered live
+        catalog, such as gateway IDs like ``claude-opus-4-6[1m]``) are returned
+        untouched. Glob patterns consult:
           1. session-pinned pattern cache (from prior async resolution)
           2. live active models discovered by list_models() (authoritative once discovered)
           3. static offline GPT catalog (direct OpenAI only, before live discovery)
         """
         if not is_model_pattern(model_id):
             return model_id
-        cached = self._resolved_model_patterns.get(model_id)
+        if (
+            self._pattern_discovery.discovered
+            and model_id in self._pattern_discovery.active_models
+        ):
+            return model_id
+        cached = self._pattern_discovery.resolved_patterns.get(model_id)
         if cached is not None:
             return cached
-        if self._active_models_discovered:
-            if not self._discovered_active_models:
+        if self._pattern_discovery.discovered:
+            if not self._pattern_discovery.active_models:
                 return None
-            return resolve_model_pattern(model_id, self._discovered_active_models)
+            direct_openai = self._is_direct_openai()
+            return resolve_model_pattern(
+                model_id,
+                self._pattern_discovery.active_models,
+                filter_non_chat=direct_openai,
+                allow_exact_literal=not direct_openai,
+            )
         static_candidates = self._static_pattern_fallback_models()
         if not static_candidates:
             return None
-        return resolve_model_pattern(model_id, static_candidates)
+        return resolve_model_pattern(
+            model_id,
+            static_candidates,
+            filter_non_chat=True,
+        )
 
     def _resolve_model_sync(self, model_id: str) -> str:
         """Pure/synchronous resolution for glob model patterns; no network I/O."""
@@ -2270,11 +2331,13 @@ class OpenAIProvider:
     async def _warm_active_models_for_patterns(self) -> None:
         """One best-effort catalog fetch to learn live active models for glob patterns.
 
-        Single attempt (no retries) under a short timeout so offline sessions
-        fall back cleanly to the static catalog. Cancellation does not mark
-        discovery attempted so a subsequent call can retry cleanly.
+        Single attempt (no retries) under a short timeout so offline direct
+        OpenAI sessions fall back cleanly to the static catalog. Transient
+        failures on custom endpoints are not permanently latched so subsequent
+        calls can retry discovery. Cancellation does not mark discovery
+        attempted so a subsequent call can retry cleanly.
         """
-        if self._pattern_discovery_attempted or self._active_models_discovered:
+        if self._pattern_discovery.attempted or self._pattern_discovery.discovered:
             return
         try:
             async with asyncio.timeout(10.0):
@@ -2286,7 +2349,7 @@ class OpenAIProvider:
                     self._record_discovered_catalog(catalog)
                 else:
                     models = await self.list_models()
-                    if not self._active_models_discovered and isinstance(models, list):
+                    if not self._pattern_discovery.discovered and isinstance(models, list):
                         from ._lifecycle import is_shutdown
 
                         direct_openai = self._is_direct_openai()
@@ -2305,11 +2368,12 @@ class OpenAIProvider:
                                 )
                             )
                         ]
-                        self._discovered_active_models = tuple(active_ids)
-                        self._active_models_discovered = True
+                        self._pattern_discovery.active_models = tuple(active_ids)
+                        self._pattern_discovery.discovered = True
         except Exception as e:  # noqa: BLE001 -- best-effort discovery with static fallback
-            self._pattern_discovery_attempted = True
             self._clear_discovered_catalog()
+            if self._is_direct_openai():
+                self._pattern_discovery.attempted = True
             logger.debug(
                 "[PROVIDER] Could not refresh active model catalog (%s: %s); "
                 "using static fallback models when available.",
@@ -2317,7 +2381,7 @@ class OpenAIProvider:
                 e,
             )
         else:
-            self._pattern_discovery_attempted = True
+            self._pattern_discovery.attempted = True
 
     async def _resolve_model_pattern_async(
         self, model_id: str, *, strict: bool = True
@@ -2336,26 +2400,27 @@ class OpenAIProvider:
         """
         if not is_model_pattern(model_id):
             return model_id
-        cached = self._resolved_model_patterns.get(model_id)
+        cached = self._pattern_discovery.resolved_patterns.get(model_id)
         if cached is not None:
             return cached
-        async with self._pattern_resolution_lock:
-            cached = self._resolved_model_patterns.get(model_id)
+        async with self._pattern_discovery.lock:
+            cached = self._pattern_discovery.resolved_patterns.get(model_id)
             if cached is not None:
                 return cached
             if (
-                not self._active_models_discovered
-                and not self._pattern_discovery_attempted
+                not self._pattern_discovery.discovered
+                and not self._pattern_discovery.attempted
             ):
                 await self._warm_active_models_for_patterns()
             resolved = self._resolve_model_sync_or_none(model_id)
             if resolved is not None:
-                self._resolved_model_patterns[model_id] = resolved
-                logger.info(
-                    "[PROVIDER] Resolved model pattern %r -> %r (session-pinned)",
-                    model_id,
-                    resolved,
-                )
+                self._pattern_discovery.resolved_patterns[model_id] = resolved
+                if resolved != model_id:
+                    logger.info(
+                        "[PROVIDER] Resolved model pattern %r -> %r (session-pinned)",
+                        model_id,
+                        resolved,
+                    )
                 return resolved
         if strict:
             raise kernel_errors.InvalidRequestError(
@@ -2377,7 +2442,7 @@ class OpenAIProvider:
         if not is_model_pattern(configured):
             return configured
         resolved = await self._resolve_model_pattern_async(configured, strict=False)
-        if resolved is not None and not is_model_pattern(resolved):
+        if resolved is not None and self._is_resolved_literal_model(resolved):
             self.default_model = resolved
             self.reasoning_effort = _resolve_config_reasoning_effort(
                 self.config.get("reasoning_effort"), resolved
@@ -3086,7 +3151,6 @@ class OpenAIProvider:
         if context_estimate < 0:
             raise ValueError("context_estimate must be a nonnegative integer")
         options = self._merge_request_options(request_options, kwargs)
-        from ._media_request import binding, marked, refused
 
         metadata = request.metadata or {}
         is_compaction_budget = (
@@ -3098,72 +3162,49 @@ class OpenAIProvider:
             if is_compaction_budget
             else (options.get("model") or request.model or self.default_model)
         )
-        has_pattern = (
-            (isinstance(raw_budget_model, str) and is_model_pattern(raw_budget_model))
-            or bool(self._extra_model_override_patterns())
+        has_unpinned_model_pattern = (
+            isinstance(raw_budget_model, str)
+            and is_model_pattern(raw_budget_model)
+            and raw_budget_model not in self._pattern_discovery.resolved_patterns
         )
+        has_unpinned_extra_pattern = any(
+            pattern not in self._pattern_discovery.resolved_patterns
+            for pattern in self._extra_model_override_patterns()
+        )
+        if has_unpinned_model_pattern or has_unpinned_extra_pattern:
 
-        if has_pattern and self._provider_count_available():
-
-            async def native_decision_with_pattern() -> dict[str, Any] | None:
-                resolved_options = dict(options)
-                resolved_request = request
-                if isinstance(raw_budget_model, str) and is_model_pattern(
-                    raw_budget_model
-                ):
-                    resolved_model = await self._resolve_model_pattern_async(
+            async def resolve_and_budget() -> dict[str, Any] | None:
+                if has_unpinned_model_pattern:
+                    await self._resolve_model_pattern_async(
                         raw_budget_model, strict=True
                     )
-                    assert resolved_model is not None
-                    if is_compaction_budget:
-                        resolved_request = request.model_copy(
-                            update={"model": resolved_model}
-                        )
-                    else:
-                        resolved_options["model"] = resolved_model
                 await self._resolve_extra_model_overrides_async(strict=True)
-                if is_compaction_budget:
-                    from .compaction import operation_params
-
-                    if marked(resolved_request) or id(resolved_request) in getattr(
-                        self, "_media_request_bindings", {}
-                    ):
-                        raise refused()
-                    guard = None
-                    assembled = self._budget_params(resolved_request)
-                    resolved_params, _ = operation_params(
-                        assembled, resolved_request.messages
-                    )
-                    resolved_params["max_output_tokens"] = assembled[
-                        "max_output_tokens"
-                    ]
-                else:
-                    guard = binding(self, resolved_request, resolved_options)
-                    resolved_params = self._budget_params(
-                        resolved_request, **resolved_options
-                    )
-                count = await self._native_input_token_count(
-                    resolved_params,
-                    **({"media_guard": guard} if guard is not None else {}),
-                )
-                if count is None:
-                    if guard is not None:
-                        raise refused()
-                    return None
-                if guard is not None:
-                    guard.validate(resolved_params, "provider-count")
-                return self._budget_decision(
-                    resolved_params,
+                result = self._request_budget_resolved(
+                    request,
                     context_estimate=context_estimate,
-                    estimated_input_tokens=count,
-                    measurement={
-                        "kind": "provider_count",
-                        "source": "official.operation",
-                        "input_tokens": count,
-                    },
+                    options=options,
+                    is_compaction_budget=is_compaction_budget,
                 )
+                return await result if inspect.isawaitable(result) else result
 
-            return native_decision_with_pattern()
+            return resolve_and_budget()
+
+        return self._request_budget_resolved(
+            request,
+            context_estimate=context_estimate,
+            options=options,
+            is_compaction_budget=is_compaction_budget,
+        )
+
+    def _request_budget_resolved(
+        self,
+        request: ChatRequest,
+        *,
+        context_estimate: int,
+        options: dict[str, Any],
+        is_compaction_budget: bool,
+    ) -> dict[str, Any] | Awaitable[dict[str, Any] | None] | None:
+        from ._media_request import binding, marked, refused
 
         if is_compaction_budget:
             from .compaction import operation_params
@@ -4513,7 +4554,9 @@ class OpenAIProvider:
         raw_extra_body = params.get("extra_body")
         extra_body_map = raw_extra_body if isinstance(raw_extra_body, dict) else {}
         for candidate_model in (params.get("model"), extra_body_map.get("model")):
-            if isinstance(candidate_model, str) and is_model_pattern(candidate_model):
+            if isinstance(candidate_model, str) and not self._is_resolved_literal_model(
+                candidate_model
+            ):
                 raise kernel_errors.InvalidRequestError(
                     f"Model pattern {candidate_model!r} matched no available or fallback models.",
                     provider=self.name,
