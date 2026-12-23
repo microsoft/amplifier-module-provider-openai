@@ -10,7 +10,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
+from ._model_listing import is_model_pattern
+
 __all__ = [
+    "GPT_5_6_MODELS",
     "GPT_6_2_MODELS",
     "GPT_6_3_MODELS",
     "GPT_6_MODELS",
@@ -432,6 +435,8 @@ def get_capabilities(model_id: str) -> ModelCapabilities:
     Exact model facts take precedence. Legacy family defaults remain below for
     compatible deployment aliases and historical readers, not new qualification.
     """
+    if is_model_pattern(model_id):
+        return ModelCapabilities(family="unknown")
     exact = _EXACT_CAPABILITIES.get(model_id)
     if exact is None and model_id.startswith("gpt-5"):
         # Retain historical dated-snapshot capability readers for GPT-5 only.

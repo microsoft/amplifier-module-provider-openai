@@ -314,6 +314,8 @@ async def test_complete_waits_for_recovered_count_before_request_event_and_gener
 @pytest.mark.parametrize('category', ['timeout', 'connection'])
 @pytest.mark.parametrize('recover', [False, True])
 async def test_transport_failures_recover_or_emit_once(category, recover, delays, monkeypatch):
+    import gc
+
     from .test_count_transport import endpoint
     from .test_count_transport import provider as local_provider
     monkeypatch.setattr(counting, 'ATTEMPT_TIMEOUT', .05)
@@ -322,28 +324,36 @@ async def test_transport_failures_recover_or_emit_once(category, recover, delays
         if attempt < 3 or not recover:
             return 'hang' if category == 'timeout' else None
         return 200, {'input_tokens': 12}
-    async with endpoint(reply) as (url, calls):
-        model, sdk = local_provider(url)
-        hooks = observe(model)
-        try:
-            if recover:
-                assert (await measure(model))['measurement']['input_tokens'] == 12
-                assert hooks.events == []
-            else:
-                with pytest.raises(counting.TokenCountError) as result:
-                    await measure(model)
-                assert result.value.count_failure == {
-                    'category': category, 'retryable': True, 'attempts': 3,
-                }
-                assert isinstance(result.value, LLMTimeoutError if category == 'timeout' else NetworkError)
-                assert result.value.retryable is True
-                assert result.value.__context__ is None and result.value.__cause__ is None
-                assert hooks.events == [failure_event(result.value.count_failure, True)]
-            assert len(calls) == 3 and len({body for _, body in calls}) == 1
-            assert delays == [1, 2]
-            assert sdk.max_retries == 7 and not sdk.is_closed()
-        finally:
-            await sdk.close()
+    # Prevent a full GC pause (~120 ms) from firing inside the 50 ms real-time timeout window.
+    gc.collect()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        async with endpoint(reply) as (url, calls):
+            model, sdk = local_provider(url)
+            hooks = observe(model)
+            try:
+                if recover:
+                    assert (await measure(model))['measurement']['input_tokens'] == 12
+                    assert hooks.events == []
+                else:
+                    with pytest.raises(counting.TokenCountError) as result:
+                        await measure(model)
+                    assert result.value.count_failure == {
+                        'category': category, 'retryable': True, 'attempts': 3,
+                    }
+                    assert isinstance(result.value, LLMTimeoutError if category == 'timeout' else NetworkError)
+                    assert result.value.retryable is True
+                    assert result.value.__context__ is None and result.value.__cause__ is None
+                    assert hooks.events == [failure_event(result.value.count_failure, True)]
+                assert len(calls) == 3 and len({body for _, body in calls}) == 1
+                assert delays == [1, 2]
+                assert sdk.max_retries == 7 and not sdk.is_closed()
+            finally:
+                await sdk.close()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.mark.asyncio
