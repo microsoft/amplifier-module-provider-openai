@@ -190,7 +190,7 @@ this provider default does not alter their tier policy.
   ordinary function calling, and structured outputs. Catalog metadata reports
   the input-oriented 272,000 window only when the endpoint returns the ID and
   an explicit selector includes it (`filters={}` or `include: ["chat-latest"]`);
-  the default GPT-6 listing and `gpt-6.1-sol` default are unchanged. Dated siblings
+  the default GPT-6 listing and `gpt-6.2-sol` default are unchanged. Dated siblings
   and near-miss IDs are not inferred. Exact observed `chat-latest` has a Standard
   token estimate of USD $5 input / $30 output / $0.50 cached input per million,
   with cached reads subtracted from total input (1000 input, 100 cached, 100 output
