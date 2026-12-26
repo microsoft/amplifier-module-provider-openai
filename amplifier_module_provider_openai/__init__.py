@@ -7120,6 +7120,8 @@ class OpenAIProvider:
                 service_tier=reported(response, "service_tier"),
             )
         if getattr(response, "model", None) == "chat-latest":
+            if not self._has_standard_openai_endpoint():
+                return None
             # Preserve missing/null/malformed evidence before legacy zero defaults.
             # This alias does not require the newer mandatory cache-write field.
             missing = object()

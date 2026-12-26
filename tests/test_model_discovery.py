@@ -268,17 +268,30 @@ def test_chat_latest_optional_zero_write_breakdown(split, shape):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("endpoint,tier,qualified", [
+    ("https://api.openai.com/v1", "default", True),
+    ("https://eu.api.openai.com/v1", "default", False),
+    ("https://gateway.example.invalid/v1", "default", False),
+    ("https://api.openai.com/v1", "priority", False),
+    ("https://eu.api.openai.com/v1", "priority", False),
+    ("https://gateway.example.invalid/v1", "priority", False),
+])
 @pytest.mark.parametrize("observed,expected", [
     ("chat-latest", Decimal("0.00755")),
     ("chat-latest-2099-01-01", None),
 ])
-async def test_chat_latest_sdk_generation_accounting(streaming, observed, expected):
+async def test_chat_latest_sdk_generation_accounting(
+    streaming, endpoint, tier, qualified, observed, expected,
+):
+    """Offline public complete() regression, not live endpoint qualification."""
     from amplifier_core import ChatRequest, Message
 
+    if not qualified:
+        expected = None
     sent, added, events = [], [], []
     payload = {
         "id": "resp_pricing", "object": "response", "created_at": 1,
-        "model": observed, "service_tier": "default", "status": "completed",
+        "model": observed, "service_tier": tier, "status": "completed",
         "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
         "output": [{
             "id": "msg_pricing", "type": "message", "role": "assistant",
@@ -293,9 +306,11 @@ async def test_chat_latest_sdk_generation_accounting(streaming, observed, expect
     }
 
     def transport(request):
+        assert request.method == "POST"
         body = json.loads(request.content)
-        if request.url.path.endswith("/input_tokens"):
+        if str(request.url) == endpoint + "/responses/input_tokens":
             return httpx.Response(200, json={"input_tokens": 1000})
+        assert str(request.url) == endpoint + "/responses"
         sent.append(body)
         if body.get("stream"):
             data = "".join(
@@ -316,26 +331,40 @@ async def test_chat_latest_sdk_generation_accounting(streaming, observed, expect
         hooks = Hooks()
 
     async with AsyncOpenAI(
-        api_key="offline", max_retries=0,
+        api_key="offline", base_url=endpoint, max_retries=0,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport), trust_env=False),
     ) as client:
         provider = OpenAIProvider(
             client=client, coordinator=Coordinator(), add_cost=added.append,
             config={"use_streaming": streaming, "max_retries": 0},
         )
+        # Standalone conversion and complete()'s aggregate accounting share the
+        # endpoint-qualified price seam; neither may serialize a guessed price.
+        from openai._models import construct_type
+        from openai.types.responses import Response
+
+        converted = provider._convert_to_chat_response(
+            construct_type(type_=Response, value=payload)
+        )
+        emitted = str(expected) if expected is not None else None
+        assert converted.usage.cost_usd == expected
+        assert json.loads(converted.model_dump_json())["usage"]["cost_usd"] == emitted
+        assert added == []
         result = await provider.complete(ChatRequest(
             model="chat-latest", messages=[Message(role="user", content="Hello")],
         ))
         assert result.usage.cost_usd == expected
-        emitted = str(expected) if expected is not None else None
         assert json.loads(result.model_dump_json())["usage"]["cost_usd"] == emitted
         assert events[0]["usage"]["cost_usd"] == emitted
         assert sum((cost for cost in added if cost is not None), Decimal(0)) == (
             expected if expected is not None else Decimal(0)
         )
         if expected is None:
-            assert not any(cost is not None for cost in added)
+            assert added == []
+        else:
+            assert added == [expected]
         assert len(sent) == 1 and sent[0]["model"] == "chat-latest"
+        assert sent[0].get("stream", False) is streaming
         assert provider.default_model == "gpt-6.2-sol"
         if expected is not None:
             # Reconciliation seam: a single provider must price the observed
