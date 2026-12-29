@@ -84,6 +84,7 @@ def _classify_assistant_calls(
     canonical,
     has_canonical,
     ordinary,
+    ordinary_call_ids,
     message_apply_patch_ids,
     inherited_apply_patch_ids,
     inherited_other_native_ids,
@@ -94,42 +95,69 @@ def _classify_assistant_calls(
             kind = item.get("type")
             if kind == "apply_patch_call":
                 cid = item.get("call_id")
-                if not isinstance(cid, str) or not cid or cid in inherited_other_native_ids:
+                if (
+                    not isinstance(cid, str)
+                    or not cid
+                    or cid in inherited_other_native_ids
+                    or cid in ordinary_call_ids
+                    or cid in message_apply_patch_ids
+                ):
                     return False
                 message_apply_patch_ids.add(cid)
             elif kind in {"function_call", "tool_call"}:
-                cid = item.get("call_id") or item.get("id")
+                cid = item.get("call_id")
                 if isinstance(cid, str) and cid:
                     if cid in message_apply_patch_ids:
                         return False
+                    ordinary_call_ids.add(cid)
                     inherited_apply_patch_ids.discard(cid)
                     inherited_other_native_ids.discard(cid)
     content = msg["content"] if isinstance(msg["content"], list) else []
-    for call in [*(msg.get("tool_calls") or []), *content]:
-        if not isinstance(call, dict):
-            continue
-        args = call.get("input") or call.get("arguments") or {}
-        name = call.get("name") or call.get("tool")
-        if name in ordinary and name != "apply_patch":
-            continue
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                return False
-        if not isinstance(args, dict):
-            continue
-        if name == "computer" and isinstance(args.get("actions"), list):
-            return False
-        if (
-            not has_canonical
-            and name == "apply_patch"
-            and args.get("type") in _APPLY_PATCH_OP_TYPES
-        ):
+    msg_legacy_patch_ids = set()
+    for source in (msg.get("tool_calls") or [], content):
+        source_patch_ids = set()
+        for call in source:
+            if not isinstance(call, dict):
+                continue
+            is_call = call.get("type") in (None, "tool_call", "function_call")
+            args = call.get("input") or call.get("arguments") or {}
+            name = call.get("name") or call.get("tool")
+            is_legacy_patch = False
+            if not (name in ordinary and name != "apply_patch"):
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        return False
+                if isinstance(args, dict):
+                    if name == "computer" and isinstance(args.get("actions"), list):
+                        return False
+                    is_legacy_patch = (
+                        not has_canonical
+                        and is_call
+                        and name == "apply_patch"
+                        and args.get("type") in _APPLY_PATCH_OP_TYPES
+                    )
+            if has_canonical or not is_call:
+                continue
             cid = call.get("id") or call.get("tool_call_id") or call.get("call_id")
-            if not isinstance(cid, str) or not cid or cid in inherited_other_native_ids:
-                return False
-            message_apply_patch_ids.add(cid)
+            if is_legacy_patch:
+                if (
+                    not isinstance(cid, str)
+                    or not cid
+                    or cid in inherited_other_native_ids
+                    or cid in ordinary_call_ids
+                    or cid in message_apply_patch_ids
+                    or cid in source_patch_ids
+                ):
+                    return False
+                source_patch_ids.add(cid)
+                msg_legacy_patch_ids.add(cid)
+            elif isinstance(cid, str) and cid:
+                if cid in message_apply_patch_ids or cid in msg_legacy_patch_ids:
+                    return False
+                ordinary_call_ids.add(cid)
+    message_apply_patch_ids.update(msg_legacy_patch_ids)
     return True
 
 
@@ -164,6 +192,7 @@ def support(provider, request, model, options):
         cid for cid in provider._native_call_ids
         if provider._native_call_types.get(cid) is not None
     }
+    ordinary_call_ids = set()
     message_apply_patch_ids = set()
     positions = []
     for index, msg in enumerate(messages):
@@ -183,8 +212,8 @@ def support(provider, request, model, options):
         if msg["role"] == "assistant":
             if not _classify_assistant_calls(
                 msg, canonical, has_canonical, ordinary,
-                message_apply_patch_ids, inherited_apply_patch_ids,
-                inherited_other_native_ids,
+                ordinary_call_ids, message_apply_patch_ids,
+                inherited_apply_patch_ids, inherited_other_native_ids,
             ):
                 return empty
             continue

@@ -1264,3 +1264,187 @@ async def test_apply_patch_tool_result_is_never_hydrated_and_rejects_images_or_c
     ])
     assert facts(p_comp, with_comp)["positions"] == []
     assert facts(p, with_comp)["positions"] == []
+
+
+@pytest.mark.parametrize("case", [
+    "same_msg_func_then_patch",
+    "same_msg_patch_then_func",
+    "same_msg_dup_patch",
+    "cross_msg_dup_patch",
+    "cross_msg_func_then_patch",
+    "cross_msg_patch_then_func",
+    "cross_msg_legacy_func_then_patch",
+    "cross_msg_patch_then_legacy_func",
+    "malformed_patch_id_only",
+])
+def test_apply_patch_call_id_collisions_duplicates_and_missing_call_id_fail_closed(case):
+    p = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    op = {"type": "create_file", "path": "x.py", "diff": "+x\n"}
+    func_item = {"type": "function_call", "call_id": "X", "name": "read_file", "arguments": "{}"}
+    patch_item = {
+        "type": "apply_patch_call", "id": "ap_1", "call_id": "X",
+        "status": "completed", "operation": op,
+    }
+    tools = [
+        ToolSpec(name="apply_patch", parameters={"type": "object", "properties": {}}),
+        ToolSpec(name="read_file", parameters={"type": "object", "properties": {}}),
+    ]
+
+    if case == "same_msg_func_then_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[
+                    ToolCallBlock(id="X", name="read_file", input={}),
+                    ToolCallBlock(id="X", name="apply_patch", input=op),
+                ],
+                metadata={"openai:output_items": [func_item, patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "same_msg_patch_then_func":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[
+                    ToolCallBlock(id="X", name="apply_patch", input=op),
+                    ToolCallBlock(id="X", name="read_file", input={}),
+                ],
+                metadata={"openai:output_items": [patch_item, func_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "same_msg_dup_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item, dict(patch_item, id="ap_2")]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_dup_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [dict(patch_item, id="ap_2")]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_func_then_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="read_file", input={})],
+                metadata={"openai:output_items": [func_item]},
+            ),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_patch_then_func":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="read_file", input={})],
+                metadata={"openai:output_items": [func_item]},
+            ),
+        ]
+    elif case == "cross_msg_legacy_func_then_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(role="assistant", content=[ToolCallBlock(id="X", name="read_file", input={})]),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_patch_then_legacy_func":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+            Message(role="assistant", content=[ToolCallBlock(id="X", name="read_file", input={})]),
+        ]
+    else:
+        assert case == "malformed_patch_id_only"
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="ap_1", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [{
+                    "type": "apply_patch_call", "id": "ap_1",
+                    "status": "completed", "operation": op,
+                }]},
+            ),
+            Message(role="tool", tool_call_id="ap_1", name="apply_patch", content="A x.py"),
+        ]
+
+    req = ChatRequest(model=MODEL, tools=tools, messages=msgs)
+    assert facts(p, req) == {
+        "v": 2,
+        "positions": [],
+        "mime_types": ["image/png", "image/jpeg", "image/webp"],
+    }
+
+
+def test_canonical_function_call_id_only_does_not_override_native_id_and_dual_legacy_patch_stays_valid():
+    # Canonical function_call without call_id (only `id`) must not clear inherited native IDs.
+    p = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    p._native_call_ids.add("comp-1")
+    p._native_call_types["comp-1"] = "computer"
+    id_only_func = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Inspect"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(id="comp-1", name="read_file", input={})],
+            metadata={"openai:output_items": [{
+                "type": "function_call", "id": "comp-1", "name": "read_file", "arguments": "{}",
+            }]},
+        ),
+        Message(role="tool", tool_call_id="comp-1", name="read_file", content="ok"),
+    ])
+    assert facts(p, id_only_func)["positions"] == []
+
+    # Equivalent dual Core representation (tool_calls + content) for a legacy apply_patch call
+    # remains valid and excludes only the patch result while keeping ordinary positions.
+    p_dual = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    req = _apply_patch_and_read_file_request(canonical=False, hydrated=False)
+    req.messages[1].tool_calls = [{
+        "id": "patch-1",
+        "name": "apply_patch",
+        "arguments": {"type": "update_file", "path": "app.py", "diff": "+line\n"},
+    }]
+    assert facts(p_dual, req)["positions"] == [
+        {"message_index": 0, "role": "user"},
+        {"message_index": 4, "role": "tool"},
+    ]
