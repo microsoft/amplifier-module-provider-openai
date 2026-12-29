@@ -18,12 +18,13 @@ import openai
 from amplifier_core.llm_errors import InvalidRequestError
 from openai import _base_client
 
-from ._chat_images import image_url, known_vision, project_messages
+from ._chat_images import has_images, image_url, known_vision, project_messages
 from ._transport import trace_request
 
 KEY = "experimental.media.v1"
 # The API permits non-animated GIF, which a MIME-only fact cannot express.
 MIMES = ("image/png", "image/jpeg", "image/webp")
+_APPLY_PATCH_OP_TYPES = ("create_file", "update_file", "delete_file", "rename_file")
 
 
 def empty_support():
@@ -78,6 +79,88 @@ def _qualified_client(client):
     }
 
 
+def _classify_assistant_calls(
+    msg,
+    canonical,
+    has_canonical,
+    ordinary,
+    ordinary_call_ids,
+    message_apply_patch_ids,
+    inherited_apply_patch_ids,
+    inherited_other_native_ids,
+):
+    """Record native apply_patch call IDs; refuse native computer or ambiguous calls."""
+    if has_canonical:
+        for item in canonical:
+            kind = item.get("type")
+            if kind == "apply_patch_call":
+                cid = item.get("call_id")
+                if (
+                    not isinstance(cid, str)
+                    or not cid
+                    or cid in inherited_other_native_ids
+                    or cid in ordinary_call_ids
+                    or cid in message_apply_patch_ids
+                ):
+                    return False
+                message_apply_patch_ids.add(cid)
+            elif kind in {"function_call", "tool_call"}:
+                cid = item.get("call_id")
+                if isinstance(cid, str) and cid:
+                    if cid in message_apply_patch_ids:
+                        return False
+                    ordinary_call_ids.add(cid)
+                    inherited_apply_patch_ids.discard(cid)
+                    inherited_other_native_ids.discard(cid)
+    content = msg["content"] if isinstance(msg["content"], list) else []
+    msg_legacy_patch_ids = set()
+    for source in (msg.get("tool_calls") or [], content):
+        source_patch_ids = set()
+        for call in source:
+            if not isinstance(call, dict):
+                continue
+            is_call = call.get("type") in (None, "tool_call", "function_call")
+            args = call.get("input") or call.get("arguments") or {}
+            name = call.get("name") or call.get("tool")
+            is_legacy_patch = False
+            if not (name in ordinary and name != "apply_patch"):
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        return False
+                if isinstance(args, dict):
+                    if name == "computer" and isinstance(args.get("actions"), list):
+                        return False
+                    is_legacy_patch = (
+                        not has_canonical
+                        and is_call
+                        and name == "apply_patch"
+                        and args.get("type") in _APPLY_PATCH_OP_TYPES
+                    )
+            if has_canonical or not is_call:
+                continue
+            cid = call.get("id") or call.get("tool_call_id") or call.get("call_id")
+            if is_legacy_patch:
+                if (
+                    not isinstance(cid, str)
+                    or not cid
+                    or cid in inherited_other_native_ids
+                    or cid in ordinary_call_ids
+                    or cid in message_apply_patch_ids
+                    or cid in source_patch_ids
+                ):
+                    return False
+                source_patch_ids.add(cid)
+                msg_legacy_patch_ids.add(cid)
+            elif isinstance(cid, str) and cid:
+                if cid in message_apply_patch_ids or cid in msg_legacy_patch_ids:
+                    return False
+                ordinary_call_ids.add(cid)
+    message_apply_patch_ids.update(msg_legacy_patch_ids)
+    return True
+
+
 def support(provider, request, model, options):
     """Only classify the frozen Core positions the existing converter accepts."""
     empty = empty_support()
@@ -101,42 +184,57 @@ def support(provider, request, model, options):
     from .neutral_computer import ordinary_names
 
     ordinary = tuple(ordinary_names([*(request.tools or []), *(options.get("tools") or [])]))
-    for msg in messages:
-        if msg["role"] != "assistant":
-            continue
-        content = msg["content"] if isinstance(msg["content"], list) else []
-        for call in [*(msg.get("tool_calls") or []), *content]:
-            if not isinstance(call, dict):
-                continue
-            args, name = call.get("input") or call.get("arguments") or {}, call.get("name")
-            if name in ordinary and name != "apply_patch":
-                continue
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except ValueError:
-                    return empty
-            if isinstance(args, dict) and (
-                (name == "computer" and isinstance(args.get("actions"), list))
-                or (name == "apply_patch" and args.get("type") in {
-                    "create_file", "update_file", "delete_file", "rename_file",
-                })
-            ):
-                return empty
+    inherited_apply_patch_ids = {
+        cid for cid in provider._native_call_ids
+        if provider._native_call_types.get(cid) is None
+    }
+    inherited_other_native_ids = {
+        cid for cid in provider._native_call_ids
+        if provider._native_call_types.get(cid) is not None
+    }
+    ordinary_call_ids = set()
+    message_apply_patch_ids = set()
     positions = []
     for index, msg in enumerate(messages):
         metadata = msg.get("metadata") or {}
+        has_canonical = "openai:output_items" in metadata
         canonical = metadata.get("openai:output_items", [])
+        allowed_canonical = (
+            {"function_call", "tool_call", "message", "reasoning", "apply_patch_call"}
+            if msg["role"] == "assistant"
+            else {"function_call", "tool_call", "message", "reasoning"}
+        )
         if not isinstance(canonical, list) or any(
-            not isinstance(item, dict) or item.get("type") not in {
-                "function_call", "tool_call", "message", "reasoning",
-            } for item in canonical
+            not isinstance(item, dict) or item.get("type") not in allowed_canonical
+            for item in canonical
         ) or any("compaction" in k or "computer" in k for k in metadata):
             return empty
+        if msg["role"] == "assistant":
+            if not _classify_assistant_calls(
+                msg, canonical, has_canonical, ordinary,
+                ordinary_call_ids, message_apply_patch_ids,
+                inherited_apply_patch_ids, inherited_other_native_ids,
+            ):
+                return empty
+            continue
         if msg["role"] not in {"user", "tool"}:
             continue
-        if msg.get("tool_call_id") in provider._native_call_ids:
+        tool_call_id = msg.get("tool_call_id")
+        if isinstance(tool_call_id, str) and tool_call_id in inherited_other_native_ids:
             return empty
+        if (
+            msg["role"] == "tool"
+            and isinstance(tool_call_id, str)
+            and (
+                tool_call_id in message_apply_patch_ids
+                or tool_call_id in inherited_apply_patch_ids
+            )
+        ):
+            # Native apply_patch_call_output carries text only; never advertise
+            # or hydrate pixels into it, while keeping ordinary positions valid.
+            if has_images(msg["content"]):
+                return empty
+            continue
         content = msg["content"]
         if isinstance(content, str):
             content = [{"type": "text", "text": content}]
@@ -156,9 +254,17 @@ def support(provider, request, model, options):
             "type": "image",
             "source": {"type": "base64", "media_type": "image/png", "data": "eA=="},
         }]
+    if any(
+        isinstance(messages[pos["message_index"]].get("tool_call_id"), str)
+        and messages[pos["message_index"]].get("tool_call_id") in message_apply_patch_ids
+        for pos in positions
+    ):
+        return empty
     try:
         projected = project_messages(
-            messages, qualified=True, model=model, strict_direct=True,
+            messages, qualified=True, model=model,
+            native_ids=message_apply_patch_ids | inherited_apply_patch_ids,
+            strict_direct=True,
             ordinary_names=ordinary,
         )
         # A generic tool must remain a correlated ordinary result, never native.

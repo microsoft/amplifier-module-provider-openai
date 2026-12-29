@@ -890,3 +890,561 @@ async def test_actual_sdk_default_error_diagnostics_do_not_expose_pixels(streami
         assert caught.value.retryable is False and caught.value.status_code == 400
     finally:
         await p.client.close()
+
+
+def _apply_patch_and_read_file_request(
+    *,
+    op_type="update_file",
+    canonical=False,
+    hydrated=False,
+    model=MODEL,
+    include_tools=True,
+):
+    operation = {"type": op_type, "path": "app.py"}
+    if op_type in ("create_file", "update_file"):
+        operation["diff"] = "+line\n"
+    patch_output = {"create_file": "A app.py", "update_file": "M app.py",
+                    "delete_file": "D app.py", "rename_file": "R app.py -> new.py"}[op_type]
+    patch_meta = {
+        "openai:output_items": [
+            {
+                "type": "reasoning", "id": "rs_patch_1",
+                "encrypted_content": "cipher-1", "summary": [],
+            },
+            {
+                "type": "apply_patch_call", "id": "ap_1", "call_id": "patch-1",
+                "status": "completed", "operation": copy.deepcopy(operation),
+            },
+        ],
+    } if canonical else None
+    read_meta = {
+        "openai:output_items": [
+            {
+                "type": "function_call", "id": "fc_read_1", "call_id": "read-1",
+                "name": "read_file", "arguments": "{\"file_path\":\"shot.png\"}",
+                "status": "completed",
+            },
+        ],
+    } if canonical else None
+    read_content = [
+        TextBlock(text="before"),
+        ImageBlock(source={"type": "base64", "media_type": "image/png", "data": PIXELS}),
+        TextBlock(text="after"),
+    ] if hydrated else [
+        TextBlock(text="before"),
+        TextBlock(text="[Session image digest]"),
+        TextBlock(text="after"),
+    ]
+    tools = [
+        ToolSpec(name="apply_patch", parameters={"type": "object", "properties": {}}),
+        ToolSpec(name="read_file", parameters={"type": "object", "properties": {}}),
+    ] if include_tools else None
+    return ChatRequest(model=model, tools=tools, messages=[
+        Message(role="user", content="Edit app.py and inspect shot.png"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(id="patch-1", name="apply_patch", input=operation)],
+            metadata=patch_meta,
+        ),
+        Message(role="tool", tool_call_id="patch-1", name="apply_patch", content=patch_output),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(id="read-1", name="read_file", input={"file_path": "shot.png"})],
+            metadata=read_meta,
+        ),
+        Message(
+            role="tool",
+            tool_call_id="read-1",
+            name="read_file",
+            content=read_content,
+            metadata={KEY: {"refs": [{"mime": "image/png"}]}},
+        ),
+    ])
+
+
+@pytest.mark.parametrize("op_type", ["create_file", "update_file", "delete_file", "rename_file"])
+@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_indexed_support_allows_apply_patch_history_and_excludes_patch_result(
+    op_type, canonical, tracked,
+):
+    p = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    if tracked:
+        p._native_call_ids.add("patch-1")
+    req = _apply_patch_and_read_file_request(op_type=op_type, canonical=canonical, hydrated=False)
+    before = req.model_dump()
+    before_ids = set(p._native_call_ids)
+    assert facts(p, req) == {
+        "v": 2,
+        "positions": [
+            {"message_index": 0, "role": "user"},
+            {"message_index": 4, "role": "tool"},
+        ],
+        "mime_types": ["image/png", "image/jpeg", "image/webp"],
+    }
+    assert req.model_dump() == before
+    assert p._client is None
+    assert p._native_call_ids == before_ids
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+def test_indexed_support_interleaved_and_parallel_apply_patch_and_read_file(canonical):
+    p = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    # Interleaved: user -> patch-1 -> read-1 -> patch-2 -> read-2 -> user
+    interleaved = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Start"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(
+                id="patch-1", name="apply_patch",
+                input={"type": "create_file", "path": "a.py", "diff": "+a\n"},
+            )],
+            metadata={"openai:output_items": [{
+                "type": "apply_patch_call", "call_id": "patch-1", "status": "completed",
+                "operation": {"type": "create_file", "path": "a.py", "diff": "+a\n"},
+            }]} if canonical else None,
+        ),
+        Message(role="tool", tool_call_id="patch-1", name="apply_patch", content="A a.py"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(id="read-1", name="read_file", input={"file_path": "1.png"})],
+            metadata={"openai:output_items": [{
+                "type": "function_call", "call_id": "read-1",
+                "name": "read_file", "arguments": "{\"file_path\":\"1.png\"}",
+            }]} if canonical else None,
+        ),
+        Message(role="tool", tool_call_id="read-1", name="read_file", content="[Session image 1]"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(
+                id="patch-2", name="apply_patch",
+                input={"type": "update_file", "path": "a.py", "diff": "+b\n"},
+            )],
+            metadata={"openai:output_items": [{
+                "type": "apply_patch_call", "call_id": "patch-2", "status": "completed",
+                "operation": {"type": "update_file", "path": "a.py", "diff": "+b\n"},
+            }]} if canonical else None,
+        ),
+        Message(role="tool", tool_call_id="patch-2", name="apply_patch", content="M a.py"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(id="read-2", name="read_file", input={"file_path": "2.png"})],
+            metadata={"openai:output_items": [{
+                "type": "function_call", "call_id": "read-2",
+                "name": "read_file", "arguments": "{\"file_path\":\"2.png\"}",
+            }]} if canonical else None,
+        ),
+        Message(role="tool", tool_call_id="read-2", name="read_file", content="[Session image 2]"),
+        Message(role="user", content="Compare"),
+    ])
+    assert facts(p, interleaved)["positions"] == [
+        {"message_index": 0, "role": "user"},
+        {"message_index": 4, "role": "tool"},
+        {"message_index": 8, "role": "tool"},
+        {"message_index": 9, "role": "user"},
+    ]
+
+    # Parallel calls in one assistant turn: apply_patch + read_file together
+    parallel = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Fix and inspect"),
+        Message(
+            role="assistant",
+            content=[
+                ToolCallBlock(
+                    id="patch-1", name="apply_patch",
+                    input={"type": "update_file", "path": "a.py", "diff": "+b\n"},
+                ),
+                ToolCallBlock(id="read-1", name="read_file", input={"file_path": "1.png"}),
+            ],
+            metadata={"openai:output_items": [
+                {
+                    "type": "apply_patch_call", "call_id": "patch-1", "status": "completed",
+                    "operation": {"type": "update_file", "path": "a.py", "diff": "+b\n"},
+                },
+                {
+                    "type": "function_call", "call_id": "read-1",
+                    "name": "read_file", "arguments": "{\"file_path\":\"1.png\"}",
+                },
+            ]} if canonical else None,
+        ),
+        Message(role="tool", tool_call_id="patch-1", name="apply_patch", content="M a.py"),
+        Message(role="tool", tool_call_id="read-1", name="read_file", content="[Session image 1]"),
+    ])
+    assert facts(p, parallel)["positions"] == [
+        {"message_index": 0, "role": "user"},
+        {"message_index": 3, "role": "tool"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-5"])
+async def test_apply_patch_history_with_read_file_image_count_and_send_exact_wire(
+    canonical, streaming, model, caplog,
+):
+    prehydration = _apply_patch_and_read_file_request(
+        op_type="update_file", canonical=canonical, hydrated=False, model=model,
+    )
+    req = _apply_patch_and_read_file_request(
+        op_type="update_file", canonical=canonical, hydrated=True, model=model,
+    )
+    req.messages[0].content = [
+        TextBlock(text="Edit app.py and inspect shot.png"),
+        ImageBlock(source={"type": "base64", "media_type": "image/webp", "data": PIXELS}),
+    ]
+    p, cap, wires, events = fixture(req, streaming=streaming, http_mode="sdk-default")
+    p._apply_patch_native = True
+    before = req.model_dump()
+    expected_support = facts(p, prehydration, model=model)
+    assert expected_support["positions"] == [
+        {"message_index": 0, "role": "user"},
+        {"message_index": 4, "role": "tool"},
+    ]
+    # Mirror HostMediaProjection.validate_binding(): support() must stay identical
+    # across count and send even after _commit_initial_assembly_state populates
+    # provider._native_call_ids on a resumed session.
+    original_validate = cap.validate
+
+    def validate(value, *, purpose, request_options=None):
+        assert facts(p, prehydration, model=model) == expected_support
+        return original_validate(value, purpose=purpose, request_options=request_options)
+
+    cap.validate = validate
+    try:
+        decision = await p.request_budget(req, context_estimate=4)
+        assert decision["measurement"]["kind"] == "provider_count"
+        result = await p.complete(req)
+        assert result.content[0].text == "OK"
+        assert "patch-1" in p._native_call_ids
+        assert [w[0] for w in wires] == [
+            "/v1/responses/input_tokens", "/v1/responses/input_tokens", "/v1/responses",
+        ]
+        assert wires[0][1]["input"] == wires[1][1]["input"] == wires[2][1]["input"]
+        items = wires[-1][1]["input"]
+        assert items[0] == {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Edit app.py and inspect shot.png"},
+                {"type": "input_image", "image_url": "data:image/webp;base64," + PIXELS},
+            ],
+        }
+        offset = 1
+        if canonical:
+            assert items[offset]["type"] == "reasoning" and items[offset]["id"] == "rs_patch_1"
+            offset += 1
+        assert items[offset]["type"] == "apply_patch_call" and items[offset]["call_id"] == "patch-1"
+        assert items[offset]["operation"] == {"type": "update_file", "path": "app.py", "diff": "+line\n"}
+        assert items[offset + 1] == {
+            "type": "apply_patch_call_output",
+            "call_id": "patch-1",
+            "output": "M app.py",
+            "status": "completed",
+        }
+        assert items[offset + 2]["type"] == "function_call" and items[offset + 2]["call_id"] == "read-1"
+        assert items[offset + 2]["name"] == "read_file"
+        tail = {"type": "input_text", "text": "after"}
+        if model in {"gpt-6.1-sol", "gpt-6.2-astra"}:
+            tail["prompt_cache_breakpoint"] = {"mode": "explicit"}
+        assert items[offset + 3] == {
+            "type": "function_call_output",
+            "call_id": "read-1",
+            "output": [
+                {"type": "input_text", "text": "before"},
+                {"type": "input_image", "image_url": "data:image/png;base64," + PIXELS},
+                tail,
+            ],
+        }
+        assert all(same for same, _, _ in cap.calls)
+        assert {purpose for _, purpose, _ in cap.calls} == {"provider-count", "provider-send"}
+        assert req.model_dump() == before
+        assert PIXELS not in json.dumps(events) + caplog.text
+    finally:
+        await p.client.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_tool_result_is_never_hydrated_and_rejects_images_or_conflicts():
+    p = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+
+    # 1. Prehydration marker on an apply_patch tool result: index 2 is NOT advertised.
+    staged_on_patch = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Inspect"),
+        Message(role="assistant", content=[
+            ToolCallBlock(
+                id="patch-1", name="apply_patch",
+                input={"type": "create_file", "path": "x", "diff": "+x"},
+            ),
+        ]),
+        Message(
+            role="tool", tool_call_id="patch-1", name="apply_patch",
+            content=[TextBlock(text="[Session image digest]")],
+            metadata={KEY: {"refs": [{"mime": "image/png"}]}},
+        ),
+    ])
+    assert facts(p, staged_on_patch)["positions"] == [{"message_index": 0, "role": "user"}]
+
+    # 2. Image block inside an apply_patch tool result (canonical or tracked) refuses completely.
+    for canonical in (False, True):
+        bad_patch = _apply_patch_and_read_file_request(canonical=canonical, hydrated=False)
+        bad_patch.messages[2].content = [
+            TextBlock(text="M app.py"),
+            ImageBlock(source={"type": "base64", "media_type": "image/png", "data": PIXELS}),
+        ]
+        bad_patch.messages[2].metadata = {KEY: {"refs": [{"mime": "image/png"}]}}
+        assert facts(p, bad_patch)["positions"] == []
+        p_live, _, wires, _ = fixture(bad_patch)
+        try:
+            with pytest.raises(InvalidRequestError):
+                await p_live.complete(bad_patch)
+            assert not wires
+        finally:
+            await p_live.client.close()
+
+    # 3. Missing/empty call_id on canonical apply_patch_call fails closed.
+    missing_id = _apply_patch_and_read_file_request(canonical=True, hydrated=False)
+    missing_id.messages[1].metadata["openai:output_items"][1]["call_id"] = ""
+    assert facts(p, missing_id)["positions"] == []
+
+    # 4. apply_patch_call in non-assistant openai:output_items fails closed.
+    wrong_role = request()
+    wrong_role.messages[0].metadata = {
+        "openai:output_items": [{"type": "apply_patch_call", "call_id": "p1"}],
+    }
+    assert facts(p, wrong_role)["positions"] == []
+
+    # 5. Reused call_id between read_file and apply_patch_call fails closed.
+    reused = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Inspect"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(id="dup-1", name="read_file", input={})],
+            metadata={"openai:output_items": [
+                {"type": "function_call", "call_id": "dup-1", "name": "read_file", "arguments": "{}"},
+            ]},
+        ),
+        Message(role="tool", tool_call_id="dup-1", name="read_file", content="[Session image]"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(
+                id="dup-1", name="apply_patch",
+                input={"type": "create_file", "path": "x", "diff": "+x"},
+            )],
+            metadata={"openai:output_items": [{
+                "type": "apply_patch_call", "call_id": "dup-1", "status": "completed",
+                "operation": {"type": "create_file", "path": "x", "diff": "+x"},
+            }]},
+        ),
+    ])
+    assert facts(p, reused)["positions"] == []
+
+    # 6. Unhashable non-string `type` inside apply_patch input never raises TypeError.
+    unhashable = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Inspect"),
+        Message(role="assistant", content=[
+            ToolCallBlock(id="ap-weird", name="apply_patch", input={"type": {"nested": "dict"}}),
+        ]),
+        Message(role="tool", tool_call_id="ap-weird", name="apply_patch", content="ok"),
+    ])
+    assert facts(p, unhashable)["positions"] == [
+        {"message_index": 0, "role": "user"},
+        {"message_index": 2, "role": "tool"},
+    ]
+
+    # 7. Native computer history (tracked or legacy) remains fail-closed even alongside read_file.
+    p_comp = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    p_comp._native_call_ids.add("comp-1")
+    p_comp._native_call_types["comp-1"] = "computer"
+    with_comp = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Inspect"),
+        Message(role="assistant", content=[ToolCallBlock(id="comp-1", name="computer", input={"actions": []})]),
+        Message(role="tool", tool_call_id="comp-1", name="computer", content="ok"),
+        Message(role="assistant", content=[ToolCallBlock(id="read-1", name="read_file", input={})]),
+        Message(role="tool", tool_call_id="read-1", name="read_file", content="[Session image]"),
+    ])
+    assert facts(p_comp, with_comp)["positions"] == []
+    assert facts(p, with_comp)["positions"] == []
+
+
+@pytest.mark.parametrize("case", [
+    "same_msg_func_then_patch",
+    "same_msg_patch_then_func",
+    "same_msg_dup_patch",
+    "cross_msg_dup_patch",
+    "cross_msg_func_then_patch",
+    "cross_msg_patch_then_func",
+    "cross_msg_legacy_func_then_patch",
+    "cross_msg_patch_then_legacy_func",
+    "malformed_patch_id_only",
+])
+def test_apply_patch_call_id_collisions_duplicates_and_missing_call_id_fail_closed(case):
+    p = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    op = {"type": "create_file", "path": "x.py", "diff": "+x\n"}
+    func_item = {"type": "function_call", "call_id": "X", "name": "read_file", "arguments": "{}"}
+    patch_item = {
+        "type": "apply_patch_call", "id": "ap_1", "call_id": "X",
+        "status": "completed", "operation": op,
+    }
+    tools = [
+        ToolSpec(name="apply_patch", parameters={"type": "object", "properties": {}}),
+        ToolSpec(name="read_file", parameters={"type": "object", "properties": {}}),
+    ]
+
+    if case == "same_msg_func_then_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[
+                    ToolCallBlock(id="X", name="read_file", input={}),
+                    ToolCallBlock(id="X", name="apply_patch", input=op),
+                ],
+                metadata={"openai:output_items": [func_item, patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "same_msg_patch_then_func":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[
+                    ToolCallBlock(id="X", name="apply_patch", input=op),
+                    ToolCallBlock(id="X", name="read_file", input={}),
+                ],
+                metadata={"openai:output_items": [patch_item, func_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "same_msg_dup_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item, dict(patch_item, id="ap_2")]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_dup_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [dict(patch_item, id="ap_2")]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_func_then_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="read_file", input={})],
+                metadata={"openai:output_items": [func_item]},
+            ),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_patch_then_func":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="read_file", input={})],
+                metadata={"openai:output_items": [func_item]},
+            ),
+        ]
+    elif case == "cross_msg_legacy_func_then_patch":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(role="assistant", content=[ToolCallBlock(id="X", name="read_file", input={})]),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+        ]
+    elif case == "cross_msg_patch_then_legacy_func":
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="X", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [patch_item]},
+            ),
+            Message(role="tool", tool_call_id="X", name="apply_patch", content="A x.py"),
+            Message(role="assistant", content=[ToolCallBlock(id="X", name="read_file", input={})]),
+        ]
+    else:
+        assert case == "malformed_patch_id_only"
+        msgs = [
+            Message(role="user", content="Inspect"),
+            Message(
+                role="assistant",
+                content=[ToolCallBlock(id="ap_1", name="apply_patch", input=op)],
+                metadata={"openai:output_items": [{
+                    "type": "apply_patch_call", "id": "ap_1",
+                    "status": "completed", "operation": op,
+                }]},
+            ),
+            Message(role="tool", tool_call_id="ap_1", name="apply_patch", content="A x.py"),
+        ]
+
+    req = ChatRequest(model=MODEL, tools=tools, messages=msgs)
+    assert facts(p, req) == {
+        "v": 2,
+        "positions": [],
+        "mime_types": ["image/png", "image/jpeg", "image/webp"],
+    }
+
+
+def test_canonical_function_call_id_only_does_not_override_native_id_and_dual_legacy_patch_stays_valid():
+    # Canonical function_call without call_id (only `id`) must not clear inherited native IDs.
+    p = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    p._native_call_ids.add("comp-1")
+    p._native_call_types["comp-1"] = "computer"
+    id_only_func = ChatRequest(model=MODEL, messages=[
+        Message(role="user", content="Inspect"),
+        Message(
+            role="assistant",
+            content=[ToolCallBlock(id="comp-1", name="read_file", input={})],
+            metadata={"openai:output_items": [{
+                "type": "function_call", "id": "comp-1", "name": "read_file", "arguments": "{}",
+            }]},
+        ),
+        Message(role="tool", tool_call_id="comp-1", name="read_file", content="ok"),
+    ])
+    assert facts(p, id_only_func)["positions"] == []
+
+    # Equivalent dual Core representation (tool_calls + content) for a legacy apply_patch call
+    # remains valid and excludes only the patch result while keeping ordinary positions.
+    p_dual = OpenAIProvider(api_key=None, config={"default_model": MODEL})
+    req = _apply_patch_and_read_file_request(canonical=False, hydrated=False)
+    req.messages[1].tool_calls = [{
+        "id": "patch-1",
+        "name": "apply_patch",
+        "arguments": {"type": "update_file", "path": "app.py", "diff": "+line\n"},
+    }]
+    assert facts(p_dual, req)["positions"] == [
+        {"message_index": 0, "role": "user"},
+        {"message_index": 4, "role": "tool"},
+    ]
